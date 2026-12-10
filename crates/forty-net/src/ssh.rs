@@ -333,7 +333,7 @@ pub fn clean_paging(text: &str) -> String {
 async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str) -> Result<String, NetError> {
     ch.data(format!("{command}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
     let mut buf: Vec<u8> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
     loop {
         let until = std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(60));
         match tokio::time::timeout_at(until, ch.wait()).await {

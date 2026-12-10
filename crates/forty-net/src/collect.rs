@@ -70,7 +70,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     };
     if config_text.is_none() {
         if let Some(s) = ssh {
-            match s.read("show").await {
+            match s.read("show full-configuration").await {
                 Ok(t) if t.contains("config system") => config_text = Some(t),
                 Ok(t) => warnings.push(format!("Config over SSH returned no configuration: {}", t.chars().take(200).collect::<String>())),
                 Err(e) => warnings.push(format!("Config over SSH failed ({e})")),

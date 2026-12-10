@@ -261,7 +261,7 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
             None => return Ok(CollectOutcome::Failed { message: "no API token or SSH credentials stored for this FortiGate".into() }),
             Some(Err(e)) => return Ok(outcome_from(e, "ssh")),
             Some(Ok(s)) => {
-                let mut res = s.read_many(&["get system status".to_string(), "show".to_string()]).await;
+                let mut res = s.read_many(&["get system status".to_string(), "show full-configuration".to_string()]).await;
                 s.close().await;
                 let (_, cfg) = res.pop().unwrap();
                 let (_, status) = res.pop().unwrap();

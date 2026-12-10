@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, AppInfo, CustomerSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
 import { AuditView } from "./components/AuditView";
-import { BestPractice, Policies } from "./components/BestPractice";
+import { BestPractice } from "./components/BestPractice";
+import { Clients } from "./components/Clients";
+import { Interfaces } from "./components/Interfaces";
+import { Logs } from "./components/Logs";
+import { Policies } from "./components/Policies";
+import { SwitchPorts } from "./components/SwitchPorts";
+import { ChangesBar, ChangesProvider } from "./changes";
 import { ConfirmWriteModal } from "./components/ConfirmWriteModal";
 import { Fleet } from "./components/Fleet";
 import { Inventory } from "./components/Inventory";
@@ -14,14 +20,33 @@ import { Troubleshoot } from "./components/Troubleshoot";
 import { TrustProvider } from "./components/TrustDialog";
 import { WifiFan } from "./components/WifiFan";
 
-type View = "fleet" | "inventory" | "overview" | "policies" | "topology" | "wifi" | "sessions" | "practice" | "troubleshoot" | "audit" | "security";
+type View =
+  | "fleet"
+  | "inventory"
+  | "overview"
+  | "policies"
+  | "interfaces"
+  | "topology"
+  | "switchports"
+  | "wifi"
+  | "clients"
+  | "sessions"
+  | "logs"
+  | "practice"
+  | "troubleshoot"
+  | "audit"
+  | "security";
 
 const DEVICE_VIEWS: [View, string][] = [
   ["overview", "Overview"],
   ["policies", "Policies"],
+  ["interfaces", "Interfaces"],
   ["topology", "Switch topology"],
+  ["switchports", "Switch ports"],
   ["wifi", "Wi-Fi / APs"],
+  ["clients", "Clients"],
   ["sessions", "Sessions"],
+  ["logs", "Logs"],
   ["practice", "Best practice"],
   ["troubleshoot", "Troubleshoot"],
 ];
@@ -46,6 +71,8 @@ function Shell() {
   const [arming, setArming] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [result, setResult] = useState<{ title: string; text: string } | null>(null);
+  const [portSwitch, setPortSwitch] = useState<string | undefined>(undefined);
+  const onArmReq = useCallback(() => setArming(true), []);
 
   const reload = useCallback(async () => {
     const [i, d] = await Promise.all([api.appInfo(), api.vaultList()]);
@@ -93,18 +120,6 @@ function Shell() {
     if (item.collected_at !== active.snapshot.source.collected_at) net.snapshotGet(active.id).then(setActive).catch(() => undefined);
   }, [snapshots, active]);
 
-  async function stageFix(lines: string[], reason: string) {
-    if (!active?.device_id) {
-      setToast("Open a live FortiGate to send changes; config files are analysed offline only.");
-      return;
-    }
-    try {
-      setStaged(await api.writeStage(active.device_id, { kind: "cli", lines }, reason));
-    } catch (e) {
-      setToast(errText(e));
-    }
-  }
-
   const deviceLabel = active ? `${active.snapshot.system.hostname} (${active.snapshot.source.label})` : "";
 
   if (fatal) {
@@ -118,6 +133,7 @@ function Shell() {
   }
 
   return (
+    <ChangesProvider mode={mode} onArm={onArmReq} onToast={setToast}>
     <div className={`app ${mode.mode === "write_armed" ? "app-armed" : ""}`}>
       <nav className="sidebar">
         <div className="brand">
@@ -162,17 +178,31 @@ function Shell() {
       <main>
         <header className="topbar">
           <div className="grow muted small">{active && view !== "fleet" && view !== "inventory" ? deviceLabel : ""}</div>
+          <ChangesBar deviceLabel={deviceLabel} />
           <ModeBar mode={mode} onArm={() => setArming(true)} onDisarm={() => api.guardDisarm().then(setMode).catch((e) => setToast(errText(e)))} />
         </header>
         {view === "fleet" && <Fleet vault={data} snapshots={snapshots} reloadSnapshots={reloadSnapshots} open={open} />}
         {view === "inventory" && <Inventory data={data} reload={reload} onStaged={setStaged} />}
-        {active && view === "overview" && <Overview v={active} go={(x) => setView(x as View)} onStageFix={stageFix} />}
-        {active && view === "policies" && <Policies v={active} />}
-        {active && view === "topology" && <Topology v={active} />}
+        {active && view === "overview" && <Overview v={active} go={(x) => setView(x as View)} label={deviceLabel} />}
+        {active && view === "policies" && <Policies v={active} label={deviceLabel} />}
+        {active && view === "interfaces" && <Interfaces v={active} label={deviceLabel} />}
+        {active && view === "topology" && (
+          <Topology
+            v={active}
+            label={deviceLabel}
+            onEditPorts={(sw) => {
+              setPortSwitch(sw);
+              setView("switchports");
+            }}
+          />
+        )}
+        {active && view === "switchports" && <SwitchPorts key={portSwitch} v={active} label={deviceLabel} initialSwitch={portSwitch} />}
         {active && view === "wifi" && <WifiFan v={active} />}
+        {active && view === "clients" && <Clients v={active} label={deviceLabel} />}
         {active && view === "sessions" && <Sessions v={active} label={deviceLabel} />}
-        {active && view === "practice" && <BestPractice v={active} onStageFix={stageFix} />}
-        {active && view === "troubleshoot" && <Troubleshoot v={active} label={deviceLabel} onStage={stageFix} />}
+        {active && view === "logs" && <Logs v={active} label={deviceLabel} />}
+        {active && view === "practice" && <BestPractice v={active} label={deviceLabel} />}
+        {active && view === "troubleshoot" && <Troubleshoot v={active} label={deviceLabel} />}
         {view === "audit" && <AuditView />}
         {view === "security" && info && <SecurityView info={info} reload={reload} />}
       </main>
@@ -184,7 +214,7 @@ function Shell() {
           onArm={() => setArming(true)}
           onClose={(r) => {
             setStaged(null);
-            if (r) setResult({ title: r.sent ? "Sent" : "Not sent", text: r.output || r.message });
+            if (r) setResult({ title: r.sent ? (r.errors.length ? "Sent with FortiOS errors" : "Sent") : "Not sent", text: [r.message, ...r.errors, "", r.output].join("\n") });
           }}
         />
       )}
@@ -221,5 +251,6 @@ function Shell() {
         </div>
       )}
     </div>
+    </ChangesProvider>
   );
 }

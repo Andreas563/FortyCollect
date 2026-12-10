@@ -25,6 +25,29 @@ pub struct Snapshot {
     pub objects: ObjectCounts,
     pub admins: Vec<Admin>,
     pub live: Option<LiveStatus>,
+    /// Names of objects that edit forms can pick from.
+    #[serde(default)]
+    pub names: ObjectNames,
+}
+
+/// A named object and the VDOM it belongs to (None in single-VDOM mode or for global objects).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedRef {
+    pub name: String,
+    pub vdom: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ObjectNames {
+    pub addresses: Vec<NamedRef>,
+    pub address_groups: Vec<NamedRef>,
+    pub services: Vec<NamedRef>,
+    pub service_groups: Vec<NamedRef>,
+    pub schedules: Vec<NamedRef>,
+    /// FortiLink VLAN interfaces usable on switch ports.
+    pub switch_vlans: Vec<NamedRef>,
+    /// switch-controller security-policy 802-1X entries.
+    pub port_security_policies: Vec<NamedRef>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -80,6 +103,8 @@ pub struct Interface {
     pub members: Vec<String>,
     pub status_up: bool,
     pub description: Option<String>,
+    #[serde(default)]
+    pub fortilink: bool,
     // Live
     #[serde(default)]
     pub link: Option<bool>,
@@ -116,6 +141,9 @@ pub struct Policy {
     pub utm: bool,
     pub profiles: Vec<String>,
     pub comments: Option<String>,
+    /// Policy section (global-label), carried forward like the FortiGate GUI does.
+    #[serde(default)]
+    pub section: Option<String>,
     // Live
     #[serde(default)]
     pub hit_count: Option<u64>,
@@ -131,6 +159,12 @@ pub struct SwitchPort {
     pub description: Option<String>,
     pub native_vlan: Option<String>,
     pub allowed_vlans: Vec<String>,
+    #[serde(default)]
+    pub untagged_vlans: Vec<String>,
+    #[serde(default)]
+    pub allowed_vlans_all: bool,
+    #[serde(default)]
+    pub security_policy: Option<String>,
     pub admin_up: bool,
     pub poe: Option<bool>,
     // Live
@@ -155,6 +189,8 @@ pub struct Switch {
     pub model: String,
     pub description: Option<String>,
     pub fortilink: Option<String>,
+    #[serde(default)]
+    pub vdom: Option<String>,
     pub ports: Vec<SwitchPort>,
     // Live
     #[serde(default)]
@@ -456,12 +492,22 @@ impl Snapshot {
                 members: strs(r.values("member")),
                 status_up: !r.is("status", "down"),
                 description: r.get("description").map(str::to_string),
+                fortilink: r.is("fortilink", "enable"),
                 ..Default::default()
             });
         }
 
         // Policies
+        let mut section: Option<(Option<String>, String)> = None;
         for (seq, (vdom, r)) in doc.rows("firewall policy").into_iter().enumerate() {
+            // global-label starts a section that runs until the next label (per VDOM).
+            let vd = vdom.map(str::to_string);
+            if section.as_ref().is_some_and(|(v, _)| *v != vd) {
+                section = None;
+            }
+            if let Some(l) = r.get("global-label") {
+                section = Some((vd.clone(), l.to_string()));
+            }
             let profiles: Vec<String> = [
                 "av-profile",
                 "webfilter-profile",
@@ -504,12 +550,13 @@ impl Snapshot {
                 utm: r.is("utm-status", "enable"),
                 profiles,
                 comments: r.get("comments").map(str::to_string),
+                section: section.as_ref().map(|(_, l)| l.clone()),
                 ..Default::default()
             });
         }
 
         // Switches
-        for (_, r) in doc.rows("switch-controller managed-switch") {
+        for (vdom, r) in doc.rows("switch-controller managed-switch") {
             let sn = r.get_or("sn", r.key).to_string();
             let ports = r
                 .sub("ports")
@@ -520,6 +567,9 @@ impl Snapshot {
                             description: pr.get("description").map(str::to_string),
                             native_vlan: pr.get("vlan").map(str::to_string),
                             allowed_vlans: strs(pr.values("allowed-vlans")),
+                            untagged_vlans: strs(pr.values("untagged-vlans")),
+                            allowed_vlans_all: pr.is("allowed-vlans-all", "enable"),
+                            security_policy: pr.get("port-security-policy").map(str::to_string),
                             admin_up: !pr.is("status", "down"),
                             poe: pr.get("poe-status").map(|v| v == "enable"),
                             ..Default::default()
@@ -533,6 +583,7 @@ impl Snapshot {
                 serial: sn,
                 description: r.get("description").map(str::to_string),
                 fortilink: r.get("fsw-wan1-peer").map(str::to_string),
+                vdom: vdom.map(str::to_string),
                 ports,
                 ..Default::default()
             });
@@ -653,6 +704,35 @@ impl Snapshot {
             service_groups: doc.rows("firewall service group").len(),
             vips: doc.rows("firewall vip").len(),
             ippools: doc.rows("firewall ippool").len(),
+        };
+
+        let names = |path: &str| -> Vec<NamedRef> {
+            doc.rows(path)
+                .into_iter()
+                .map(|(v, r)| NamedRef { name: r.key.to_string(), vdom: v.map(str::to_string) })
+                .collect()
+        };
+        let fortilink: Vec<&str> = s.interfaces.iter().filter(|i| i.fortilink).map(|i| i.name.as_str()).collect();
+        let switch_vlans = s
+            .interfaces
+            .iter()
+            .filter(|i| i.parent.as_deref().is_some_and(|p| fortilink.contains(&p)))
+            .map(|i| NamedRef { name: i.name.clone(), vdom: i.vdom.clone() })
+            .collect();
+        let mut schedules = names("firewall schedule recurring");
+        schedules.extend(names("firewall schedule onetime"));
+        schedules.extend(names("firewall schedule group"));
+        if !schedules.iter().any(|n| n.name == "always") {
+            schedules.insert(0, NamedRef { name: "always".into(), vdom: None });
+        }
+        s.names = ObjectNames {
+            addresses: names("firewall address"),
+            address_groups: names("firewall addrgrp"),
+            services: names("firewall service custom"),
+            service_groups: names("firewall service group"),
+            schedules,
+            switch_vlans,
+            port_security_policies: names("switch-controller security-policy 802-1X"),
         };
 
         for (_, r) in doc.rows("system admin") {

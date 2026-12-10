@@ -342,9 +342,9 @@ pub async fn execute_write(dev: &Device, action: &WriteAction) -> Result<String,
             let v = rest.send_write(method, path, body.as_ref()).await.map_err(|e| e.to_string())?;
             Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
-        WriteAction::Cli { lines } => {
+        WriteAction::Cli { lines, hold_secs } => {
             let s = ssh_for(dev).await.ok_or("no SSH credentials stored for this FortiGate")?.map_err(|e| e.to_string())?;
-            let out = s.run_script(lines).await.map_err(|e| e.to_string());
+            let out = s.run_script(lines, *hold_secs).await.map_err(|e| e.to_string());
             s.close().await;
             out
         }
@@ -400,5 +400,89 @@ pub async fn confirm_and_send(state: &State<'_, AppState>, id: Uuid, digest: Str
             detail,
         })
     })?;
-    Ok(crate::SendOutcome { sent, message: if sent { "Sent. The response is in the audit log.".into() } else { output.clone() }, output })
+    let errors = if sent && matches!(staged.action, WriteAction::Cli { .. }) { forty_net::ssh::detect_errors(&output) } else { vec![] };
+    let message = match (sent, errors.is_empty()) {
+        (true, true) => "Sent. FortiOS reported no errors.".to_string(),
+        (true, false) => format!("Sent, but FortiOS reported {} error(s). Lines before the error were applied.", errors.len()),
+        (false, _) => output.clone(),
+    };
+    Ok(crate::SendOutcome { sent, message, output, errors })
+}
+
+// ----- Clients, logs, LLDP --------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Fetched<T> {
+    Ok { data: T },
+    TrustRequired { channel: String, fingerprint: String },
+    IdentityChanged { channel: String, expected: String, got: String },
+    Failed { message: String },
+}
+
+fn fetched_err<T>(e: NetError, channel: &str) -> Fetched<T> {
+    match outcome_from(e, channel) {
+        CollectOutcome::TrustRequired { channel, fingerprint } => Fetched::TrustRequired { channel, fingerprint },
+        CollectOutcome::IdentityChanged { channel, expected, got } => Fetched::IdentityChanged { channel, expected, got },
+        CollectOutcome::Failed { message } => Fetched::Failed { message },
+        CollectOutcome::Ok { .. } => Fetched::Failed { message: "unexpected".into() },
+    }
+}
+
+fn need_rest<T>(dev: &Device, what: &str) -> Result<RestClient, Fetched<T>> {
+    match rest_for(dev) {
+        Some(Ok(r)) => Ok(r),
+        Some(Err(e)) => Err(fetched_err(e, "https")),
+        None => Err(Fetched::Failed { message: format!("{what} needs a REST API token for this FortiGate") }),
+    }
+}
+
+#[tauri::command]
+pub async fn clients_fetch(state: State<'_, AppState>, device_id: Uuid) -> CmdResult<Fetched<forty_net::clients::ClientsReport>> {
+    let (dev, _) = device_copy(&state, device_id)?;
+    let rest = match need_rest(&dev, "The clients view") {
+        Ok(r) => r,
+        Err(f) => return Ok(f),
+    };
+    let rep = forty_net::clients::fetch(&rest).await;
+    // If every source failed on identity, surface the trust prompt.
+    if rep.clients.is_empty() && !rep.errors.is_empty() {
+        if let Err(e) = rest.get("/api/v2/monitor/system/status").await {
+            return Ok(fetched_err(e, "https"));
+        }
+    }
+    Ok(Fetched::Ok { data: rep })
+}
+
+#[tauri::command]
+pub async fn logs_fetch(state: State<'_, AppState>, device_id: Uuid, query: forty_net::logs::LogQuery) -> CmdResult<Fetched<forty_net::logs::LogPage>> {
+    let (dev, _) = device_copy(&state, device_id)?;
+    let rest = match need_rest(&dev, "The log viewer") {
+        Ok(r) => r,
+        Err(f) => return Ok(f),
+    };
+    Ok(match forty_net::logs::fetch(&rest, &query).await {
+        Ok(p) => Fetched::Ok { data: p },
+        Err(e) => fetched_err(e, "https"),
+    })
+}
+
+#[tauri::command]
+pub async fn lldp_check(state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid) -> CmdResult<Fetched<forty_net::lldp::LldpReport>> {
+    let (dev, _) = device_copy(&state, device_id)?;
+    let snap = match snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone()) {
+        Some(s) => s,
+        None => return Ok(Fetched::Failed { message: "Collect the FortiGate first so the switches are known.".into() }),
+    };
+    if snap.switches.is_empty() {
+        return Ok(Fetched::Failed { message: "This FortiGate manages no FortiSwitches.".into() });
+    }
+    let s = match ssh_for(&dev).await {
+        None => return Ok(Fetched::Failed { message: "The LLDP check runs a read-only diagnose command per switch and needs SSH credentials for this FortiGate.".into() }),
+        Some(Err(e)) => return Ok(fetched_err(e, "ssh")),
+        Some(Ok(s)) => s,
+    };
+    let rep = forty_net::lldp::run(&s, &snap).await;
+    s.close().await;
+    Ok(Fetched::Ok { data: rep })
 }

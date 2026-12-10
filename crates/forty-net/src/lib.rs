@@ -5,7 +5,10 @@
 //! read paths reject anything the guard does not classify as a read, and the
 //! write paths are only called with actions released by the guard.
 
+pub mod clients;
 pub mod collect;
+pub mod lldp;
+pub mod logs;
 pub mod rest;
 pub mod sessions;
 pub mod ssh;

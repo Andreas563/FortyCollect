@@ -267,6 +267,19 @@ pub(crate) struct SendOutcome {
     pub sent: bool,
     pub message: String,
     pub output: String,
+    /// FortiOS error lines found in the CLI output. A push with errors may
+    /// have been applied only in part.
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+fn drafts_get(state: State<AppState>) -> CmdResult<Vec<forty_core::vault::Draft>> {
+    with_core(&state, |c| Ok(c.vault.drafts().to_vec()))
+}
+
+#[tauri::command]
+fn drafts_set(state: State<AppState>, drafts: Vec<forty_core::vault::Draft>) -> CmdResult<()> {
+    with_core(&state, |c| c.vault.set_drafts(drafts))
 }
 
 #[tauri::command]
@@ -317,7 +330,12 @@ pub fn run() {
             write_stage,
             write_cancel,
             write_confirm,
+            drafts_get,
+            drafts_set,
             audit_read,
+            net::clients_fetch,
+            net::logs_fetch,
+            net::lldp_check,
             net::snapshot_list,
             net::snapshot_get,
             net::snapshot_remove,

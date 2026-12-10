@@ -11,7 +11,7 @@ async fn main() {
         Ok(s) => {
             println!("read: {:?}", s.read("get system status").await.map(|o| o.chars().take(60).collect::<String>()));
             println!("blocked: {:?}", s.read("execute reboot").await.err());
-            println!("script: {:?}", s.run_script(&["echo one".into(), "echo two".into()]).await.map(|o| o.chars().take(200).collect::<String>()));
+            println!("script: {:?}", s.run_script(&["echo one".into(), "echo two".into()], 0).await.map(|o| o.chars().take(200).collect::<String>()));
             s.close().await;
         }
         Err(e) => println!("ERR {e:?}"),

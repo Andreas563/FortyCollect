@@ -2,7 +2,7 @@ import { fmtBytes, SnapshotView } from "../api";
 import { Kpi, Score } from "./Fleet";
 import { FindingCard } from "./BestPractice";
 
-export function Overview({ v, go, onStageFix }: { v: SnapshotView; go: (view: string) => void; onStageFix: (lines: string[], reason: string) => void }) {
+export function Overview({ v, go, label }: { v: SnapshotView; go: (view: string) => void; label: string }) {
   const s = v.snapshot;
   const live = s.live;
   const swOn = s.switches.filter((w) => w.online).length;
@@ -163,7 +163,7 @@ export function Overview({ v, go, onStageFix }: { v: SnapshotView; go: (view: st
           <h2>Top issues</h2>
           {top.length === 0 && <p className="muted">No high or critical findings.</p>}
           {top.map((f) => (
-            <FindingCard key={f.id} f={f} compact canStage={!!v.device_id} onStage={onStageFix} />
+            <FindingCard key={f.id} f={f} compact v={v} label={label} />
           ))}
           <button className="btn btn-small" onClick={() => go("practice")}>
             All findings

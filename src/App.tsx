@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, AppInfo, CustomerSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
+import { api, AppInfo, CustomerSummary, DeviceSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
 import { AuditView } from "./components/AuditView";
 import { BestPractice } from "./components/BestPractice";
 import { Clients } from "./components/Clients";
@@ -9,9 +9,10 @@ import { Policies } from "./components/Policies";
 import { SwitchPorts } from "./components/SwitchPorts";
 import { ChangesBar, ChangesProvider } from "./changes";
 import { ConfirmWriteModal } from "./components/ConfirmWriteModal";
-import { Fleet } from "./components/Fleet";
+import { Fleet, useCollect } from "./components/Fleet";
 import { Inventory } from "./components/Inventory";
 import { ArmDialog, ModeBar } from "./components/ModeBar";
+import { ConnState, ManageSel, SideTree } from "./components/SideTree";
 import { Overview } from "./components/Overview";
 import { SecurityView } from "./components/SecurityView";
 import { Sessions } from "./components/Sessions";
@@ -73,6 +74,9 @@ function Shell() {
   const [result, setResult] = useState<{ title: string; text: string } | null>(null);
   const [portSwitch, setPortSwitch] = useState<string | undefined>(undefined);
   const onArmReq = useCallback(() => setArming(true), []);
+  const [conn, setConn] = useState<ConnState>({});
+  const [manage, setManage] = useState<ManageSel>({ kind: "none" });
+  const collect = useCollect();
 
   const reload = useCallback(async () => {
     const [i, d] = await Promise.all([api.appInfo(), api.vaultList()]);
@@ -112,6 +116,76 @@ function Shell() {
     }
   }
 
+  /** Connect read-only to a FortiGate, then (optionally) open it. */
+  const connect = useCallback(
+    async (d: DeviceSummary, label: string, openAfter = true) => {
+      setConn((c) => ({ ...c, [d.id]: { busy: true } }));
+      try {
+        const o = await collect(d.id, label);
+        if (o.status === "ok") {
+          setConn((c) => ({ ...c, [d.id]: {} }));
+          const list = await net.snapshotList();
+          setSnapshots(list);
+          if (openAfter) {
+            setActive(await net.snapshotGet(o.snapshot_id));
+            setView("overview");
+          }
+          if (o.warnings.length) setToast(`Connected with ${o.warnings.length} warning(s): ${o.warnings.slice(0, 2).join("; ")}`);
+        } else {
+          const msg = o.status === "failed" ? o.message : "The FortiGate's identity was not trusted.";
+          setConn((c) => ({ ...c, [d.id]: { error: msg } }));
+          if (openAfter) setToast(`${d.name}: ${msg}`);
+        }
+      } catch (e) {
+        setConn((c) => ({ ...c, [d.id]: { error: errText(e) } }));
+        if (openAfter) setToast(`${d.name}: ${errText(e)}`);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const labelOf = (id: string, fallback: string) => {
+    for (const c of data) for (const s of c.sites) for (const d of s.devices) if (d.id === id) return `${c.name} / ${s.name} / ${d.name}`;
+    return fallback;
+  };
+
+  async function addDevice(c: CustomerSummary) {
+    try {
+      let siteId = c.sites[0]?.id;
+      if (!siteId) {
+        siteId = await api.siteAdd(c.id, "Main");
+        await reload();
+      }
+      setManage({ kind: "new-device", siteId });
+      setView("inventory");
+    } catch (e) {
+      setToast(errText(e));
+    }
+  }
+
+  async function addCustomer(name: string) {
+    try {
+      const id = await api.customerAdd(name);
+      const siteId = await api.siteAdd(id, "Main");
+      await reload();
+      setManage({ kind: "new-device", siteId });
+      setView("inventory");
+    } catch (e) {
+      setToast(errText(e));
+    }
+  }
+
+  async function openFile() {
+    try {
+      const id = await net.configImport();
+      await reloadSnapshots();
+      if (id) await open(id);
+    } catch (e) {
+      setToast(errText(e));
+    }
+  }
+
   // Refresh the active snapshot when the list changes (e.g. after Refresh).
   useEffect(() => {
     if (!active) return;
@@ -143,29 +217,30 @@ function Shell() {
           </span>
         </div>
         <button className={view === "fleet" ? "active" : ""} onClick={() => setView("fleet")}>
-          Fleet
+          Dashboard
         </button>
-        <button className={view === "inventory" ? "active" : ""} onClick={() => setView("inventory")}>
-          Customers & devices
-        </button>
-        <div className="nav-section">
-          {active ? (
-            <>
-              <div className="nav-device" title={active.snapshot.source.label}>
-                {active.snapshot.system.hostname}
-                <span className="muted small">{active.snapshot.source.kind === "live" ? "live" : active.snapshot.source.kind === "ssh" ? "ssh" : "config file"}</span>
-              </div>
-              {DEVICE_VIEWS.map(([k, l]) => (
-                <button key={k} className={view === k ? "active" : ""} onClick={() => setView(k)}>
-                  {l}
-                </button>
-              ))}
-            </>
-          ) : (
-            <div className="muted small pad">Open a FortiGate or config file from Fleet to see its views.</div>
-          )}
+        <div className="nav-section nav-scroll">
+          <SideTree
+            data={data}
+            snapshots={snapshots}
+            activeId={active && view !== "fleet" && view !== "inventory" && view !== "audit" && view !== "security" ? active.id : null}
+            conn={conn}
+            onConnect={(d, label) => connect(d, label, true)}
+            onOpen={open}
+            onManage={(m) => {
+              setManage(m);
+              setView("inventory");
+            }}
+            onAddCustomer={addCustomer}
+            onAddDevice={addDevice}
+            onOpenFile={openFile}
+            deviceNav={DEVICE_VIEWS.map(([k, l]) => (
+              <button key={k} className={view === k ? "active" : ""} onClick={() => setView(k)}>
+                {l}
+              </button>
+            ))}
+          />
         </div>
-        <div className="grow" />
         <button className={view === "audit" ? "active" : ""} onClick={() => setView("audit")}>
           Audit log
         </button>
@@ -181,8 +256,23 @@ function Shell() {
           <ChangesBar deviceLabel={deviceLabel} />
           <ModeBar mode={mode} onArm={() => setArming(true)} onDisarm={() => api.guardDisarm().then(setMode).catch((e) => setToast(errText(e)))} />
         </header>
-        {view === "fleet" && <Fleet vault={data} snapshots={snapshots} reloadSnapshots={reloadSnapshots} open={open} />}
-        {view === "inventory" && <Inventory data={data} reload={reload} onStaged={setStaged} />}
+        {view === "fleet" && (
+          <Fleet
+            vault={data}
+            snapshots={snapshots}
+            reloadSnapshots={reloadSnapshots}
+            open={open}
+            conn={conn}
+            connect={connect}
+            onAddCustomer={() => {
+              setManage({ kind: "none" });
+              setView("inventory");
+            }}
+          />
+        )}
+        {view === "inventory" && (
+          <Inventory data={data} reload={reload} onStaged={setStaged} sel={manage} setSel={setManage} onConnect={(d) => connect(d, labelOf(d.id, d.name), true)} />
+        )}
         {active && view === "overview" && <Overview v={active} go={(x) => setView(x as View)} label={deviceLabel} />}
         {active && view === "policies" && <Policies v={active} label={deviceLabel} />}
         {active && view === "interfaces" && <Interfaces v={active} label={deviceLabel} />}

@@ -21,10 +21,9 @@ jobs:
             os: windows-latest
             args: ""
             rust_targets: ""
-          - name: macOS universal
-            os: macos-latest
-            args: "--target universal-apple-darwin"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          # macOS is paused: GitHub's macOS runners were not available
+          # (jobs timed out waiting). Re-add this entry and the macOS
+          # packaging step from git history to build it again.
     runs-on: ${{ matrix.os }}
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout does not
@@ -72,20 +71,6 @@ jobs:
           Copy-Item packaging/README-windows.txt pkg/portable/README.txt
           Compress-Archive -Path pkg/installer/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Installer.zip"
           Compress-Archive -Path pkg/portable/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Portable.zip"
-      - name: Package zips (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          b=target/universal-apple-darwin/release/bundle
-          mkdir -p out pkg/installer
-          cp $b/dmg/*.dmg pkg/installer/
-          cp packaging/README-macos.txt pkg/installer/README.txt
-          (cd pkg/installer && ditto -c -k . "../../out/FortyCollect_${v}_macOS_Universal_Installer.zip")
-          mkdir -p pkg/portable
-          cp -R "$b/macos/FortyCollect.app" pkg/portable/
-          cp packaging/README-macos.txt pkg/portable/README.txt
-          (cd pkg/portable && ditto -c -k --sequesterRsrc . "../../out/FortyCollect_${v}_macOS_Universal_Portable.zip")
       - uses: actions/upload-artifact@v4
         with:
           name: FortyCollect-${{ runner.os }}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { CollectOutcome, CustomerSummary, errText, net, SnapshotListItem } from "../api";
+import { CollectOutcome, CustomerSummary, DeviceSummary, errText, net, SnapshotListItem } from "../api";
+import { ConnState } from "./SideTree";
 import { useTrust } from "./TrustDialog";
 
 interface Props {
@@ -7,9 +8,10 @@ interface Props {
   snapshots: SnapshotListItem[];
   reloadSnapshots: () => Promise<void>;
   open: (snapshotId: string) => void;
+  conn: ConnState;
+  connect: (d: DeviceSummary, label: string, openAfter: boolean) => Promise<void>;
+  onAddCustomer: () => void;
 }
-
-type RowState = { busy?: boolean; error?: string; warnings?: string[] };
 
 /** Collect from one device, handling trust prompts. Returns the outcome. */
 export function useCollect() {
@@ -28,12 +30,11 @@ export function useCollect() {
   };
 }
 
-export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
-  const [rows, setRows] = useState<Record<string, RowState>>({});
+export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, onAddCustomer }: Props) {
+  const rows = conn;
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
-  const collect = useCollect();
 
   const devices = useMemo(
     () =>
@@ -49,26 +50,14 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
     reloadSnapshots();
   }, [reloadSnapshots]);
 
-  async function one(id: string, label: string) {
-    setRows((r) => ({ ...r, [id]: { busy: true } }));
-    try {
-      const o = await collect(id, label);
-      setRows((r) => ({
-        ...r,
-        [id]: o.status === "ok" ? { warnings: o.warnings } : { error: o.status === "failed" ? o.message : o.status },
-      }));
-    } catch (e) {
-      setRows((r) => ({ ...r, [id]: { error: errText(e) } }));
-    }
-    await reloadSnapshots();
-  }
+  const one = (d: DeviceSummary, label: string) => connect(d, label, false);
 
   async function all() {
     setRunning(true);
     // Six at a time keeps 100+ FortiGates manageable without flooding links.
     const queue = [...devices];
     const worker = async () => {
-      for (let x = queue.shift(); x; x = queue.shift()) await one(x.d.id, x.label);
+      for (let x = queue.shift(); x; x = queue.shift()) await one(x.d, x.label);
     };
     await Promise.all(Array.from({ length: Math.min(6, queue.length) }, worker));
     setRunning(false);
@@ -95,23 +84,23 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
   return (
     <div className="page">
       <div className="row">
-        <h1 className="grow">Fleet</h1>
+        <h1 className="grow">Dashboard</h1>
         <input placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
         <button className="btn" onClick={importFile}>
           Open config file…
         </button>
         <button className="btn btn-primary" disabled={running || devices.length === 0} onClick={all}>
-          {running ? "Collecting…" : `Collect all (${devices.length})`}
+          {running ? "Connecting…" : `Connect to all (${devices.length})`}
         </button>
       </div>
       <p className="muted">
-        Collecting only reads from the FortiGates (REST GET and read-only CLI). Results stay in memory on this PC and are cleared when the app
-        closes.
+        Connecting only reads from the FortiGates (REST GET and read-only CLI). Results stay in memory on this PC and are cleared when the app
+        closes. Click a FortiGate in the list on the left to connect to it and open it.
       </p>
       {error && <div className="callout callout-error">{error}</div>}
 
       <div className="kpis">
-        <Kpi label="FortiGates" value={`${snapByDevice.size}/${devices.length}`} sub="collected" />
+        <Kpi label="FortiGates" value={`${snapByDevice.size}/${devices.length}`} sub="connected" />
         <Kpi label="FortiSwitches" value={totals.sw} sub={totals.swOff ? `${totals.swOff} offline` : "all online or unknown"} bad={totals.swOff > 0} />
         <Kpi label="FortiAPs" value={totals.ap} sub={totals.apOff ? `${totals.apOff} offline` : "all online or unknown"} bad={totals.apOff > 0} />
         <Kpi label="High/critical findings" value={totals.high} bad={totals.high > 0} />
@@ -146,12 +135,12 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
                   <div className="muted small">{site}</div>
                 </td>
                 <td>
-                  {s ? `${s.model ?? ""} · ${s.version ?? ""}` : <span className="muted">not collected</span>}
+                  {s ? `${s.model ?? ""} · ${s.version ?? ""}` : <span className="muted">not connected</span>}
                   {s?.kind === "ssh" && <div className="muted small">SSH only</div>}
                 </td>
                 <td>
                   {st.busy ? (
-                    <span className="muted">collecting…</span>
+                    <span className="muted">connecting…</span>
                   ) : st.error ? (
                     <span className="pill pill-danger" title={st.error}>
                       {st.error.length > 40 ? st.error.slice(0, 40) + "…" : st.error}
@@ -159,15 +148,14 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
                   ) : s ? (
                     s.high > 0 ? <span className="pill pill-danger">{s.high} high</span> : <span className="pill pill-ok">ok</span>
                   ) : null}
-                  {st.warnings && st.warnings.length > 0 && <div className="muted small" title={st.warnings.join("\n")}>{st.warnings.length} warning(s)</div>}
                 </td>
                 <td>{s && s.cpu != null ? `${Math.round(s.cpu)}% / ${Math.round(s.mem ?? 0)}%` : ""}</td>
                 <td>{s ? <Online total={s.switches} off={s.switches_offline} /> : ""}</td>
                 <td>{s ? <Online total={s.aps} off={s.aps_offline} /> : ""}</td>
                 <td>{s ? <Score v={s.score} /> : ""}</td>
                 <td onClick={(e) => e.stopPropagation()}>
-                  <button className="btn btn-small" disabled={st.busy} onClick={() => one(d.id, label)}>
-                    {s ? "Refresh" : "Collect"}
+                  <button className="btn btn-small btn-primary" disabled={st.busy} onClick={() => connect(d, label, true)}>
+                    {s ? "Refresh" : "Connect"}
                   </button>
                 </td>
               </tr>
@@ -175,8 +163,14 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open }: Props) {
           })}
           {devices.length === 0 && (
             <tr>
-              <td colSpan={9} className="muted">
-                No FortiGates yet. Add them under Customers & devices, or open a config file to analyse it offline.
+              <td colSpan={9}>
+                <div className="empty">
+                  <h2>No FortiGates yet</h2>
+                  <p className="muted">Add a customer, then add its FortiGates with their address and a read-only REST API token or SSH login.</p>
+                  <button className="btn btn-primary" onClick={onAddCustomer}>
+                    + Add customer
+                  </button>
+                </div>
               </td>
             </tr>
           )}

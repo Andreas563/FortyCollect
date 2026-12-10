@@ -336,6 +336,8 @@ pub fn run() {
             net::clients_fetch,
             net::logs_fetch,
             net::lldp_check,
+            net::api_setup_stage,
+            net::api_setup_confirm,
             net::snapshot_list,
             net::snapshot_get,
             net::snapshot_remove,

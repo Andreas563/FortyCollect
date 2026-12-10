@@ -98,7 +98,7 @@ impl SshSession {
         }
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.exec(true, command).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        collect(&mut ch, Duration::from_secs(120)).await
+        collect(&mut ch, Duration::from_secs(120)).await.map(|o| strip_banner(&o))
     }
 
     /// Run several read-only commands over one SSH connection (one exec
@@ -116,6 +116,10 @@ impl SshSession {
     pub async fn run_script(&self, lines: &[String], hold_secs: u32) -> Result<String, NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        // Get past a post-login banner ("Press 'a' to accept") before typing,
+        // otherwise the first character of the script answers the banner.
+        let greeting = wait_ready(&mut ch).await?;
+        let greeting = strip_banner(&greeting);
         let mut script = String::new();
         for l in lines {
             script.push_str(l);
@@ -124,7 +128,7 @@ impl SshSession {
         if hold_secs == 0 {
             script.push_str("exit\n");
             ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-            return collect(&mut ch, Duration::from_secs(180)).await;
+            return collect(&mut ch, Duration::from_secs(180)).await.map(|o| greeting + &o);
         }
         // Keep the console open to capture debug output, then leave.
         ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
@@ -140,14 +144,14 @@ impl SshSession {
                     }
                 }
                 Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
-                    return Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"));
+                    return Ok(greeting + &String::from_utf8_lossy(&out).replace("\r\n", "\n"));
                 }
                 Ok(_) => {}
             }
         }
         ch.data(&b"exit\n"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
         let rest = collect(&mut ch, Duration::from_secs(30)).await.unwrap_or_default();
-        Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n") + &rest)
+        Ok(greeting + &String::from_utf8_lossy(&out).replace("\r\n", "\n") + &rest)
     }
 
     pub async fn close(self) {
@@ -155,8 +159,62 @@ impl SshSession {
     }
 }
 
+/// The prompt FortiOS shows after a post-login banner (`set post-login-banner enable`).
+const BANNER_PROMPT: &str = "to accept)";
+
+fn has_banner_prompt(buf: &[u8]) -> bool {
+    let tail = &buf[buf.len().saturating_sub(4096)..];
+    String::from_utf8_lossy(tail).to_ascii_lowercase().contains(&format!("press 'a' {BANNER_PROMPT}"))
+}
+
+/// Remove a post-login banner (everything up to "(Press 'a' to accept):") from output.
+pub fn strip_banner(out: &str) -> String {
+    let low = out.to_ascii_lowercase();
+    match low.find(BANNER_PROMPT) {
+        Some(i) => {
+            let rest = &out[i + BANNER_PROMPT.len()..];
+            rest.trim_start_matches(':').trim_start_matches(['a', ' ']).trim_start_matches('\n').to_string()
+        }
+        None => out.to_string(),
+    }
+}
+
+/// Wait until the shell is ready for input: answer a post-login banner with
+/// "a", then wait for the CLI prompt (or a short quiet period).
+async fn wait_ready(ch: &mut russh::Channel<client::Msg>) -> Result<String, NetError> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut answered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let quiet = if out.is_empty() { Duration::from_secs(5) } else { Duration::from_millis(1500) };
+        let until = std::cmp::min(deadline, tokio::time::Instant::now() + quiet);
+        match tokio::time::timeout_at(until, ch.wait()).await {
+            Err(_) => break, // quiet: ready
+            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                out.extend_from_slice(&data);
+                if !answered && has_banner_prompt(&out) {
+                    ch.data(&b"a"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+                    answered = true;
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&out);
+                let last = text.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
+                if (last.ends_with('#') || last.ends_with('$')) && last.len() < 200 && (!has_banner_prompt(&out) || answered) {
+                    break;
+                }
+            }
+            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                return Err(NetError::Other(format!("the SSH session closed during login: {}", String::from_utf8_lossy(&out).trim())));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"))
+}
+
 async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<String, NetError> {
     let mut out = Vec::new();
+    let mut answered = false;
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         let msg = tokio::time::timeout_at(deadline, ch.wait()).await.map_err(|_| NetError::Timeout)?;
@@ -165,6 +223,11 @@ async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Resul
                 out.extend_from_slice(&data);
                 if out.len() > MAX_OUTPUT {
                     return Err(NetError::Other("command output too large".into()));
+                }
+                // A post-login banner also holds exec commands until it is accepted.
+                if !answered && has_banner_prompt(&out) {
+                    ch.data(&b"a"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+                    answered = true;
                 }
             }
             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
@@ -221,9 +284,33 @@ pub fn detect_errors(output: &str) -> Vec<String> {
     out
 }
 
+/// The key printed by `execute api-user generate-key <name>`
+/// ("New API key: <key>").
+pub fn parse_api_key(output: &str) -> Option<String> {
+    output.lines().find_map(|l| {
+        let i = l.to_ascii_lowercase().find("new api key:")?;
+        let k = l[i + "new api key:".len()..].split_whitespace().next()?;
+        (k.len() >= 20 && k.chars().all(|c| c.is_ascii_alphanumeric())).then(|| k.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::detect_errors;
+    use super::{detect_errors, parse_api_key, strip_banner};
+
+    #[test]
+    fn finds_new_api_key() {
+        let out = "FGT # execute api-user generate-key fortycollect\nNew API key: Abc123def456ghi789jkl012mno345\n\nNOTE: The bearer of this API key will be granted all access privileges assigned to the api-user fortycollect.\n";
+        assert_eq!(parse_api_key(out).as_deref(), Some("Abc123def456ghi789jkl012mno345"));
+        assert_eq!(parse_api_key("Command fail. Return code -3"), None);
+    }
+
+    #[test]
+    fn strips_post_login_banner() {
+        let out = "POST WARNING:\nThis is a private computer system.\n \n(Press 'a' to accept):a\nFGT # get system status\nVersion: x\n";
+        assert_eq!(strip_banner(out), "FGT # get system status\nVersion: x\n");
+        assert_eq!(strip_banner("Version: x\n"), "Version: x\n");
+    }
 
     #[test]
     fn finds_fortios_errors() {

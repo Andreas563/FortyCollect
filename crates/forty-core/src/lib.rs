@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod error;
+pub mod fortios;
 pub mod guard;
 pub mod keystore;
 pub mod vault;

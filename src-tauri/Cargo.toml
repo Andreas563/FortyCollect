@@ -14,6 +14,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 forty-core = { path = "../crates/forty-core" }
+forty-net = { path = "../crates/forty-net" }
+tokio = { version = "1", features = ["sync"] }
+futures = "0.3"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

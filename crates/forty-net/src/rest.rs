@@ -1,0 +1,220 @@
+//! FortiOS REST API client with certificate pinning.
+//!
+//! FortiGates usually present self-signed certificates, so normal CA
+//! validation does not help. Instead the SHA-256 fingerprint of the server's
+//! certificate is pinned on first use (after the user accepts it in the UI)
+//! and every later connection must present exactly that certificate. The TLS
+//! handshake signature is still verified against that certificate's key.
+//!
+//! TLS uses rustls with the aws-lc-rs provider. It offers the hybrid
+//! post-quantum key exchange X25519MLKEM768 first; FortiOS picks it if the
+//! firmware supports it, otherwise a classical group.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use forty_core::guard::{api_is_read, HttpMethod};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::NetError;
+
+pub fn cert_fingerprint(der: &[u8]) -> String {
+    hex::encode(Sha256::digest(der))
+        .to_uppercase()
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[derive(Debug)]
+struct PinVerifier {
+    pinned: Option<String>,
+    seen: Arc<Mutex<Option<String>>>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fp = cert_fingerprint(end_entity.as_ref());
+        *self.seen.lock().unwrap() = Some(fp.clone());
+        match &self.pinned {
+            Some(p) if p.eq_ignore_ascii_case(&fp) => Ok(ServerCertVerified::assertion()),
+            _ => Err(rustls::Error::General("certificate not pinned".into())),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+pub struct RestClient {
+    base: String,
+    token: Zeroizing<String>,
+    vdom: Option<String>,
+    http: reqwest::Client,
+    pinned: Option<String>,
+    seen: Arc<Mutex<Option<String>>>,
+}
+
+impl RestClient {
+    pub fn new(host: &str, port: u16, token: &str, vdom: Option<&str>, pinned: Option<String>) -> Result<Self, NetError> {
+        let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let seen = Arc::new(Mutex::new(None));
+        let verifier = PinVerifier { pinned: pinned.clone(), seen: seen.clone(), algs: provider.signature_verification_algorithms };
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| NetError::Other(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(120))
+            .user_agent(concat!("FortyCollect/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| NetError::Other(e.to_string()))?;
+        let h = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+        Ok(Self {
+            base: format!("https://{h}:{port}"),
+            token: Zeroizing::new(token.to_string()),
+            vdom: vdom.map(str::to_string),
+            http,
+            pinned,
+            seen,
+        })
+    }
+
+    fn map_send_err(&self, e: reqwest::Error) -> NetError {
+        let seen = self.seen.lock().unwrap().clone();
+        if let Some(fp) = seen {
+            match &self.pinned {
+                None => return NetError::UntrustedCert { fingerprint: fp },
+                Some(p) if !p.eq_ignore_ascii_case(&fp) => {
+                    return NetError::CertChanged { expected: p.clone(), got: fp }
+                }
+                _ => {}
+            }
+        }
+        if e.is_timeout() {
+            NetError::Timeout
+        } else if e.is_connect() {
+            NetError::Connect(format!("{e}"))
+        } else {
+            NetError::Other(format!("{e}"))
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        let mut u = format!("{}{}", self.base, path);
+        if let Some(v) = &self.vdom {
+            if !path.contains("vdom=") && !path.contains("scope=global") {
+                u.push(if path.contains('?') { '&' } else { '?' });
+                u.push_str("vdom=");
+                u.push_str(v);
+            }
+        }
+        u
+    }
+
+    async fn check(resp: reqwest::Response) -> Result<reqwest::Response, NetError> {
+        let st = resp.status();
+        if st.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(match st.as_u16() {
+            401 => NetError::Auth("the API token was rejected".into()),
+            403 => NetError::Auth(
+                "access denied: check the API user's profile and that this PC is in its trusted hosts".into(),
+            ),
+            404 => NetError::NotFound,
+            _ => NetError::Http { status: st.as_u16(), body: body.chars().take(400).collect() },
+        })
+    }
+
+    /// Read-only GET. Refuses anything the guard would not call a read.
+    pub async fn get(&self, path: &str) -> Result<Value, NetError> {
+        if !api_is_read(&HttpMethod::Get, path) {
+            return Err(NetError::Other(format!("refusing non-read path {path}")));
+        }
+        let resp = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|e| self.map_send_err(e))?;
+        let resp = Self::check(resp).await?;
+        resp.json().await.map_err(|e| NetError::Other(format!("bad JSON from {path}: {e}")))
+    }
+
+    pub async fn get_text(&self, path: &str) -> Result<String, NetError> {
+        if !api_is_read(&HttpMethod::Get, path) {
+            return Err(NetError::Other(format!("refusing non-read path {path}")));
+        }
+        let resp = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|e| self.map_send_err(e))?;
+        let resp = Self::check(resp).await?;
+        resp.text().await.map_err(|e| NetError::Other(e.to_string()))
+    }
+
+    /// Send a write. Only call this with an action released by the guard.
+    pub async fn send_write(&self, method: &HttpMethod, path: &str, body: Option<&Value>) -> Result<Value, NetError> {
+        let m = match method {
+            HttpMethod::Post => reqwest::Method::POST,
+            HttpMethod::Put => reqwest::Method::PUT,
+            HttpMethod::Delete => reqwest::Method::DELETE,
+            HttpMethod::Get => return Err(NetError::Other("GET is not a write".into())),
+        };
+        // The rendered text shown to the user has the exact path, so the VDOM
+        // must not be appended silently here.
+        let mut req = self.http.request(m, format!("{}{}", self.base, path)).bearer_auth(self.token.as_str());
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await.map_err(|e| self.map_send_err(e))?;
+        let resp = Self::check(resp).await?;
+        Ok(resp.json().await.unwrap_or(Value::Null))
+    }
+}

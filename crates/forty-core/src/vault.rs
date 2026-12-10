@@ -416,6 +416,18 @@ impl Vault {
         self.save()
     }
 
+    /// Forget a pinned identity so it is asked for again on next connect.
+    pub fn clear_pin(&mut self, id: Uuid, tls: bool, ssh: bool) -> Result<()> {
+        let d = self.device_mut(id)?;
+        if tls {
+            d.tls_fingerprint = None;
+        }
+        if ssh {
+            d.ssh_host_key = None;
+        }
+        self.save()
+    }
+
     /// Produce an encrypted backup that only `recipient` can open.
     pub fn export_backup(&self, recipient: &HybridPublicKey) -> Result<Vec<u8>> {
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&self.data)?);

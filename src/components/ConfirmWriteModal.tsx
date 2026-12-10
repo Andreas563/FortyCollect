@@ -4,7 +4,7 @@ import { api, errText, Mode, StagedWrite } from "../api";
 interface Props {
   staged: StagedWrite;
   mode: Mode;
-  onClose: (result?: string) => void;
+  onClose: (result?: { sent: boolean; message: string; output: string }) => void;
   onArm: () => void;
 }
 
@@ -33,7 +33,7 @@ export function ConfirmWriteModal({ staged, mode, onClose, onArm }: Props) {
     setError(null);
     try {
       const r = await api.writeConfirm(staged.id, staged.digest);
-      onClose(r.message);
+      onClose(r);
     } catch (e) {
       setError(errText(e));
     } finally {

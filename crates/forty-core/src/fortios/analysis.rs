@@ -133,22 +133,59 @@ pub fn analyze(doc: Option<&ConfigDoc>, snap: &Snapshot) -> Report {
 
 // ----- Administrative access ------------------------------------------------
 
+/// Interfaces where a local-in policy denies traffic (deny is the default
+/// action) or uses a negated source, destination or service. "any" covers all.
+fn local_in_covered(doc: Option<&ConfigDoc>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(d) = doc else { return out };
+    for path in ["firewall local-in-policy", "firewall local-in-policy6"] {
+        for (_, r) in d.rows(path) {
+            if r.is("status", "disable") {
+                continue;
+            }
+            let deny = !r.is("action", "accept");
+            let negate = ["srcaddr-negate", "dstaddr-negate", "service-negate"].iter().any(|k| r.is(k, "enable"));
+            if deny || negate {
+                out.extend(r.values("intf").iter().cloned());
+            }
+        }
+    }
+    out
+}
+
 fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
     let s = c.snap;
     let wan = wan_interfaces(s);
+    // HTTP management is redirected to HTTPS unless admin-https-redirect is
+    // explicitly disabled, so a plain "http" in allowaccess is not cleartext.
+    let https_redirect = doc
+        .and_then(|d| d.first("system global"))
+        .map(|g| !g.is("admin-https-redirect", "disable"))
+        .unwrap_or(true);
+    let covered = local_in_covered(doc);
+    let is_covered = |name: &str| covered.iter().any(|c| c == "any" || c == name);
 
     for i in &s.interfaces {
         let aa: Vec<&str> = i.allowaccess.iter().map(String::as_str).collect();
-        let insecure: Vec<&str> = aa.iter().copied().filter(|a| matches!(*a, "http" | "telnet")).collect();
-        let on_wan = wan.contains(&i.name);
+        let insecure: Vec<&str> = aa
+            .iter()
+            .copied()
+            .filter(|a| *a == "telnet" || (*a == "http" && !https_redirect && !is_covered(&i.name)))
+            .collect();
+        // A deny or negated local-in policy on the interface already restricts
+        // who can reach management, so don't flag it as exposed.
+        let on_wan = wan.contains(&i.name) && !is_covered(&i.name);
         let mgmt_on_wan: Vec<&str> = if on_wan {
-            aa.iter().copied().filter(|a| matches!(*a, "http" | "https" | "ssh" | "telnet" | "snmp")).collect()
+            aa.iter()
+                .copied()
+                .filter(|a| matches!(*a, "https" | "ssh" | "telnet" | "snmp") || (*a == "http" && !https_redirect))
+                .collect()
         } else {
             vec![]
         };
 
         if !mgmt_on_wan.is_empty() {
-            let keep: Vec<&str> = aa.iter().copied().filter(|a| !mgmt_on_wan.contains(a)).collect();
+            let keep: Vec<&str> = aa.iter().copied().filter(|a| !mgmt_on_wan.contains(a) && *a != "http").collect();
             c.add(
                 &format!("admin-wan-{}", i.name),
                 if mgmt_on_wan.iter().any(|a| matches!(*a, "http" | "telnet")) { Severity::Critical } else { Severity::High },
@@ -188,35 +225,12 @@ fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
     }
 
     for a in &s.admins {
+        // Trusted hosts are intentionally not checked (user preference).
         if a.api {
-            if a.trusted_hosts.is_empty() {
-                c.add(
-                    &format!("api-trusthost-{}", a.name),
-                    Severity::High,
-                    "Admin access",
-                    format!("REST API user {} has no trusted hosts", a.name),
-                    "An API token works from any source address unless trusted hosts are set. Limit it to the management stations that use it.",
-                    vec![format!("system api-user {} profile {}", a.name, a.profile)],
-                    None,
-                    None,
-                );
-            }
             continue;
         }
         if a.remote {
             continue;
-        }
-        if a.trusted_hosts.is_empty() && a.profile == "super_admin" {
-            c.add(
-                &format!("admin-trusthost-{}", a.name),
-                Severity::High,
-                "Admin access",
-                format!("Super-admin {} can log in from any address", a.name),
-                "Set trusted hosts on administrator accounts so a stolen password can't be used from anywhere.",
-                vec![format!("system admin {} accprofile {}", a.name, a.profile)],
-                None,
-                None,
-            );
         }
         if !a.two_factor {
             c.add(
@@ -937,7 +951,6 @@ end
             "admin-wan-wan1",
             "admin-cleartext-internal",
             "admin-timeout",
-            "admin-trusthost-admin",
             "admin-2fa-admin",
             "admin-default-name",
             "policy-anyany-1",
@@ -956,8 +969,28 @@ end
         assert_eq!(unused.evidence, vec!["unused1"]);
         assert!(unused.fix.as_ref().unwrap().contains(&"    delete \"unused1\"".to_string()));
         let wan = r.findings.iter().find(|f| f.id == "admin-wan-wan1").unwrap();
-        assert_eq!(wan.severity, Severity::Critical);
+        // http is redirected to https by default, so this is High, not Critical.
+        assert_eq!(wan.severity, Severity::High);
+        assert!(!ids.iter().any(|i| i.contains("trusthost")));
         assert!(wan.fix.as_ref().unwrap().contains(&"        set allowaccess ping".to_string()));
         assert!(r.score < 100);
+    }
+
+    #[test]
+    fn http_and_local_in_rules() {
+        let no_redirect = CONF.replace("    set admintimeout 60\n", "    set admintimeout 60\n    set admin-https-redirect disable\n");
+        let d = parse(&no_redirect).unwrap();
+        let r = analyze(Some(&d), &Snapshot::from_config(&d, "t"));
+        let wan = r.findings.iter().find(|f| f.id == "admin-wan-wan1").unwrap();
+        assert_eq!(wan.severity, Severity::Critical);
+
+        let with_local_in = format!(
+            "{CONF}config firewall local-in-policy\n    edit 1\n        set intf \"wan1\"\n        set srcaddr \"mgmt\"\n        set srcaddr-negate enable\n        set dstaddr \"all\"\n        set service \"HTTPS\" \"HTTP\"\n        set schedule \"always\"\n    next\nend\n"
+        );
+        let d = parse(&with_local_in).unwrap();
+        let r = analyze(Some(&d), &Snapshot::from_config(&d, "t"));
+        assert!(r.findings.iter().all(|f| f.id != "admin-wan-wan1"));
+        // Telnet on the LAN is still flagged.
+        assert!(r.findings.iter().any(|f| f.id == "admin-cleartext-internal"));
     }
 }

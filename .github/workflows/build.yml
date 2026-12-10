@@ -59,6 +59,7 @@ jobs:
       # Package everything as .zip so it can be downloaded where .exe/.dmg
       # downloads are blocked.
       - name: Package zips (Windows)
+        id: pkg
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -66,13 +67,14 @@ jobs:
           New-Item -ItemType Directory -Force out, pkg/installer, pkg/portable | Out-Null
           Copy-Item target/release/bundle/nsis/*.exe pkg/installer/
           Copy-Item target/release/bundle/msi/*.msi pkg/installer/
-          Copy-Item target/release/fortycollect.exe pkg/portable/FortyCollect.exe
+          Copy-Item target/release/fortycollect.exe "pkg/portable/FortyCollect_${v}_portable.exe"
           Copy-Item packaging/README-windows.txt pkg/installer/README.txt
           Copy-Item packaging/README-windows.txt pkg/portable/README.txt
           Compress-Archive -Path pkg/installer/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Installer.zip"
           Compress-Archive -Path pkg/portable/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Portable.zip"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:
-          name: FortyCollect-${{ runner.os }}
+          name: FortyCollect-${{ steps.pkg.outputs.version }}-${{ runner.os }}
           path: out/*.zip
           if-no-files-found: error

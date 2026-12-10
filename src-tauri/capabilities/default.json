@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for the main window. No shell, no file system, no HTTP from the web view: all device and file access happens in Rust.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

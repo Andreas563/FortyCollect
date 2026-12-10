@@ -33,8 +33,8 @@ pub enum NetError {
     Connect(String),
     #[error("timed out")]
     Timeout,
-    #[error("not found on this FortiOS version")]
-    NotFound,
+    #[error("{path} returned 404 (not found): the endpoint may not exist on this FortiOS version, or the VDOM does not match")]
+    NotFound { path: String },
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
     #[error("{0}")]

@@ -542,7 +542,7 @@ fn apply_device_input(d: &mut Device, i: DeviceInput) -> Result<()> {
     Ok(())
 }
 
-fn seal_to(plain: &[u8], recipient: &HybridPublicKey) -> Result<Vec<u8>> {
+pub(crate) fn seal_to(plain: &[u8], recipient: &HybridPublicKey) -> Result<Vec<u8>> {
     let dek = SymKey::generate();
     let env = Envelope {
         format: FORMAT.into(),
@@ -552,6 +552,16 @@ fn seal_to(plain: &[u8], recipient: &HybridPublicKey) -> Result<Vec<u8>> {
         data: dek.seal(plain, DATA_AAD)?,
     };
     Ok(serde_json::to_vec_pretty(&env)?)
+}
+
+/// Open bytes written by [`seal_to`] with the root identity.
+pub(crate) fn open_sealed(raw: &[u8], root: &RootSecret) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let env: Envelope = serde_json::from_slice(raw)?;
+    if env.format != FORMAT {
+        return Err(Error::Invalid(format!("unknown format {}", env.format)));
+    }
+    let dek = crypto::unwrap_key(&env.wrapped_dek, &root.identity())?;
+    dek.open(&env.data, DATA_AAD)
 }
 
 /// Write via a temp file in the same directory, fsync, then rename.

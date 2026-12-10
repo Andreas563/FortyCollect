@@ -93,23 +93,56 @@ impl SshSession {
 
     /// Run one read-only command. Refused if the classifier calls it a write.
     pub async fn read(&self, command: &str) -> Result<String, NetError> {
-        if let CliClass::Write(why) = classify_cli(command) {
-            return Err(NetError::Other(format!("refusing to run a non-read command over the read path: {why}")));
-        }
-        let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.exec(true, command).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        collect(&mut ch, Duration::from_secs(120)).await.map(|o| strip_banner(&o))
+        let mut r = self.read_many(&[command.to_string()]).await;
+        r.pop().map(|(_, o)| o).unwrap_or_else(|| Err(NetError::Other("no output".into())))
     }
 
-    /// Run several read-only commands over one SSH connection (one exec
-    /// channel each, which avoids console paging). Returns each command with
-    /// its output; a failing command does not stop the rest.
+    /// Run several read-only commands in one interactive console. FortiOS
+    /// holds exec commands behind a post-login banner, so the console is
+    /// used instead: the banner is accepted, `--More--` pages are skipped and
+    /// the output of each command is cut out between its echo and the next
+    /// prompt. A failing command does not stop the rest.
     pub async fn read_many(&self, lines: &[String]) -> Vec<(String, Result<String, NetError>)> {
         let mut out = Vec::with_capacity(lines.len());
+        let mut console = None;
         for l in lines {
-            out.push((l.clone(), self.read(l).await));
+            if let CliClass::Write(why) = classify_cli(l) {
+                out.push((l.clone(), Err(NetError::Other(format!("refusing to run a non-read command over the read path: {why}")))));
+                continue;
+            }
+            if console.is_none() {
+                match self.open_console().await {
+                    Ok(c) => console = Some(c),
+                    Err(e) => {
+                        out.push((l.clone(), Err(e)));
+                        continue;
+                    }
+                }
+            }
+            let (ch, host) = console.as_mut().unwrap();
+            let r = run_in_console(ch, host, l).await;
+            if r.is_err() {
+                // Start a fresh console for the next command.
+                if let Some((ch, _)) = console.take() {
+                    let _ = ch.close().await;
+                }
+            }
+            out.push((l.clone(), r));
+        }
+        if let Some((ch, _)) = console {
+            let _ = ch.data(&b"exit\n"[..]).await;
+            let _ = ch.close().await;
         }
         out
+    }
+
+    async fn open_console(&self) -> Result<(russh::Channel<client::Msg>, String), NetError> {
+        let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_pty(false, "vt100", 512, 50, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        let greeting = wait_ready(&mut ch).await?;
+        let host = prompt_host(&greeting).ok_or_else(|| NetError::Other(format!("no FortiOS prompt after login: {}", greeting.trim())))?;
+        Ok((ch, host))
     }
 
     /// Run a released write script in an interactive shell.
@@ -255,6 +288,100 @@ async fn wait_ready(ch: &mut russh::Channel<client::Msg>) -> Result<String, NetE
     Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"))
 }
 
+/// The host part of a FortiOS prompt such as `FGT-1 # ` or `FGT-1 (root) # `.
+pub fn prompt_host(text: &str) -> Option<String> {
+    let last = clean_paging(text);
+    let last = last.trim_end().rsplit('\n').next()?.trim().to_string();
+    if !(last.ends_with('#') || last.ends_with('$')) {
+        return None;
+    }
+    let host = last.split([' ', '(']).next()?.trim().to_string();
+    (!host.is_empty() && host.len() < 80).then_some(host)
+}
+
+fn is_prompt_line(line: &str, host: &str) -> bool {
+    let l = line.trim();
+    l.starts_with(host) && (l.ends_with('#') || l.ends_with('$')) && l.len() < host.len() + 80
+}
+
+/// Remove `--More--` paging prompts and the carriage-return erasing that follows.
+pub fn clean_paging(text: &str) -> String {
+    let t = text.replace("\r\n", "\n").replace("--More-- ", "").replace("--More--", "");
+    let mut out = String::with_capacity(t.len());
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                // "\r      \r" erases the pager line: drop it.
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'\r') {
+                    chars.next();
+                }
+            }
+            '\u{8}' => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Type one command, page through `--More--`, and return what it printed.
+async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str) -> Result<String, NetError> {
+    ch.data(format!("{command}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let until = std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(60));
+        match tokio::time::timeout_at(until, ch.wait()).await {
+            Err(_) => return Err(NetError::Timeout),
+            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                buf.extend_from_slice(&data);
+                if buf.len() > MAX_OUTPUT {
+                    return Err(NetError::Other("command output too large".into()));
+                }
+                let tail = String::from_utf8_lossy(&buf[buf.len().saturating_sub(256)..]).to_string();
+                if tail.trim_end().ends_with("--More--") {
+                    ch.data(&b" "[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+                    continue;
+                }
+                if !tail.ends_with(' ') {
+                    continue;
+                }
+                let text = clean_paging(&String::from_utf8_lossy(&buf));
+                let last = text.rsplit('\n').next().unwrap_or("");
+                if is_prompt_line(last, host) {
+                    return Ok(cut_output(&text, command));
+                }
+            }
+            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                let text = clean_paging(&String::from_utf8_lossy(&buf));
+                return Ok(cut_output(&text, command));
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Drop the echoed command line and the trailing prompt.
+pub fn cut_output(text: &str, command: &str) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if let Some(i) = lines.iter().take(3).position(|l| l.trim_end().ends_with(command.trim())) {
+        lines.drain(..=i);
+    }
+    if lines.last().map(|l| l.trim().ends_with('#') || l.trim().ends_with('$') || l.trim().is_empty()) == Some(true) {
+        lines.pop();
+    }
+    let mut s = lines.join("\n");
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
 pub fn is_password_prompt(chunk: &str) -> bool {
     let last = chunk.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("").to_ascii_lowercase();
     last.contains("password") && last.ends_with(':')
@@ -373,7 +500,16 @@ pub fn parse_api_key(output: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_errors, is_password_prompt, parse_api_key, strip_banner};
+    use super::{clean_paging, cut_output, detect_errors, is_password_prompt, parse_api_key, prompt_host, strip_banner};
+
+    #[test]
+    fn pages_and_cuts_console_output() {
+        let raw = "show system dns\r\nconfig system dns\r\n    set primary 1.1.1.1\r\n--More-- \r         \r    set secondary 8.8.8.8\r\nend\r\n\r\nFGT-1 # ";
+        let t = clean_paging(raw);
+        assert_eq!(cut_output(&t, "show system dns"), "config system dns\n    set primary 1.1.1.1\n    set secondary 8.8.8.8\nend\n");
+        assert_eq!(prompt_host("Welcome\r\n\r\nFGT-1 (root) # ").as_deref(), Some("FGT-1"));
+        assert_eq!(prompt_host("FGT-1 # ").as_deref(), Some("FGT-1"));
+    }
 
     #[test]
     fn spots_password_prompt() {

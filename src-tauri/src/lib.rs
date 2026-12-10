@@ -27,6 +27,7 @@ pub(crate) struct Core {
     vault: Vault,
     guard: Guard,
     audit: AuditLog,
+    revisions: forty_core::revisions::RevisionStore,
 }
 
 pub(crate) struct AppState {
@@ -51,8 +52,9 @@ fn open_core(dir: PathBuf) -> forty_core::Result<Core> {
     let vault_path = dir.join("vault.fcv");
     let root = load_or_create_root(&os_keystore::OsKeyStore, !vault_path.exists())?;
     let audit = AuditLog::open(dir.join("audit.fcl"), root.audit_key())?;
+    let revisions = forty_core::revisions::RevisionStore::new(dir.join("revisions"), forty_core::crypto::RootSecret::from_bytes(*root.as_bytes()));
     let vault = Vault::open(vault_path, root)?;
-    Ok(Core { vault, guard: Guard::new(), audit })
+    Ok(Core { vault, guard: Guard::new(), audit, revisions })
 }
 
 // ----- App info ------------------------------------------------------------
@@ -132,7 +134,10 @@ fn device_update(state: State<AppState>, id: Uuid, input: DeviceInput) -> CmdRes
 
 #[tauri::command]
 fn device_delete(state: State<AppState>, id: Uuid) -> CmdResult<()> {
-    with_core(&state, |c| c.vault.delete_device(id))
+    with_core(&state, |c| {
+        c.vault.delete_device(id)?;
+        c.revisions.delete_device(id)
+    })
 }
 
 // ----- Backup --------------------------------------------------------------
@@ -338,6 +343,9 @@ pub fn run() {
             net::lldp_check,
             net::api_setup_stage,
             net::api_setup_confirm,
+            net::revisions_list,
+            net::revision_diff,
+            net::revision_text,
             net::snapshot_list,
             net::snapshot_get,
             net::snapshot_remove,

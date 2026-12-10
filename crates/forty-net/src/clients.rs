@@ -170,6 +170,56 @@ pub async fn fetch(rest: &RestClient) -> ClientsReport {
     ClientsReport { clients: merge(&lists[0], &lists[1], &lists[2], &lists[3], &lists[4]), errors }
 }
 
+fn is_ipv4(s: &str) -> bool {
+    let p: Vec<&str> = s.split('.').collect();
+    p.len() == 4 && p.iter().all(|x| x.parse::<u8>().is_ok())
+}
+
+/// Build clients from CLI output when the REST monitor API is not available:
+/// `get system arp` and `execute dhcp lease-list`.
+pub fn from_cli(arp: &str, dhcp: &str) -> Vec<Client> {
+    let mut m: BTreeMap<String, Client> = BTreeMap::new();
+    fn get<'a>(m: &'a mut BTreeMap<String, Client>, mac: &str, src: &str) -> Option<&'a mut Client> {
+        let mac = norm_mac(mac)?;
+        let c = m.entry(mac.clone()).or_insert_with(|| Client { mac, connection: "unknown".into(), ..Default::default() });
+        if !c.sources.iter().any(|s| s == src) {
+            c.sources.push(src.into());
+        }
+        Some(c)
+    }
+    // Address  Age(min)  Hardware Addr  Interface
+    for l in arp.lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() >= 4 && is_ipv4(t[0]) {
+            if let Some(c) = get(&mut m, t[2], "arp") {
+                set(&mut c.ip, Some(t[0].to_string()));
+                set(&mut c.interface, Some(t[3].to_string()));
+            }
+        }
+    }
+    // <interface>
+    //   IP  MAC-Address  Hostname  VCI  SSID  AP  SERVER-ID  Expiry
+    let mut iface: Option<String> = None;
+    for l in dhcp.lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() == 1 && !is_ipv4(t[0]) {
+            iface = Some(t[0].to_string());
+            continue;
+        }
+        if t.len() >= 2 && is_ipv4(t[0]) && norm_mac(t[1]).is_some() {
+            let host = t.get(2).filter(|h| {
+                !["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(h) && h.parse::<u32>().is_err() && !h.starts_with("MSFT") && !h.starts_with("android-dhcp") && !h.starts_with("udhcp")
+            });
+            if let Some(c) = get(&mut m, t[1], "dhcp") {
+                set(&mut c.ip, Some(t[0].to_string()));
+                set(&mut c.hostname, host.map(|h| h.to_string()));
+                set(&mut c.interface, iface.clone());
+            }
+        }
+    }
+    m.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +240,22 @@ mod tests {
         assert_eq!(pc.ip.as_deref(), Some("10.0.0.5"));
         let w = c.iter().find(|x| x.mac == "aa:bb:cc:00:00:02").unwrap();
         assert_eq!((w.connection.as_str(), w.ap.as_deref()), ("wifi", Some("AP1")));
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn clients_from_cli() {
+        let arp = "Address           Age(min)   Hardware Addr      Interface\n192.168.1.110     0          aa:bb:cc:dd:ee:01 internal\n10.0.0.1          2          aa:bb:cc:dd:ee:02 wan1\n";
+        let dhcp = "internal\n  IP                MAC-Address         Hostname            VCI                 SSID    AP SERVER-ID  Expiry\n  192.168.1.110     aa:bb:cc:dd:ee:01   laptop-1            MSFT 5.0                    1  Thu Dec 11 10:00:00 2026\n  192.168.1.111     aa:bb:cc:dd:ee:03   Thu Dec 11 10:00:00 2026\n";
+        let c = from_cli(arp, dhcp);
+        assert_eq!(c.len(), 3);
+        let a = c.iter().find(|x| x.mac.ends_with("01")).unwrap();
+        assert_eq!(a.hostname.as_deref(), Some("laptop-1"));
+        assert_eq!(a.interface.as_deref(), Some("internal"));
+        assert_eq!(c.iter().find(|x| x.mac.ends_with("03")).unwrap().hostname, None);
     }
 }

@@ -5,6 +5,7 @@
 //! every field is read defensively from a list of known names.
 
 use forty_core::fortios::config::{parse, ConfigDoc};
+use forty_core::fortios::version::FosVersion;
 use forty_core::fortios::model::{AccessPoint, HaPeer, LiveStatus, Radio, Snapshot, Switch, SwitchPort, device_model_from_serial};
 use serde_json::Value;
 
@@ -44,6 +45,8 @@ fn arr(v: &Value) -> Vec<Value> {
 pub struct Collected {
     pub snapshot: Snapshot,
     pub config: Option<ConfigDoc>,
+    /// The raw configuration text, kept for revisions.
+    pub config_text: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -54,8 +57,10 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     let status = rest.get("/api/v2/monitor/system/status").await?;
     let st = results(&status);
 
-    // 2. Configuration.
-    let mut config_text = match rest.get_text("/api/v2/monitor/system/config/backup?scope=global").await {
+    // 2. Configuration. 7.6 and later want POST for the (read-only) backup.
+    let fos = text(&status, &["version"]).and_then(|v| FosVersion::find(&v));
+    let post_first = fos.map(|v| v.at_least(7, 6)).unwrap_or(false);
+    let mut config_text = match rest.backup_config(post_first).await {
         Ok(t) if t.contains("config system") => Some(t),
         Ok(_) => None,
         Err(e) => {
@@ -66,7 +71,8 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     if config_text.is_none() {
         if let Some(s) = ssh {
             match s.read("show").await {
-                Ok(t) => config_text = Some(t),
+                Ok(t) if t.contains("config system") => config_text = Some(t),
+                Ok(t) => warnings.push(format!("Config over SSH returned no configuration: {}", t.chars().take(200).collect::<String>())),
                 Err(e) => warnings.push(format!("Config over SSH failed ({e})")),
             }
         }
@@ -299,5 +305,5 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
 
     live.errors = warnings.clone();
     snap.live = Some(live);
-    Ok(Collected { snapshot: snap, config, warnings })
+    Ok(Collected { snapshot: snap, config, config_text, warnings })
 }

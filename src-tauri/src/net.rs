@@ -9,6 +9,8 @@ use std::sync::Mutex;
 use forty_core::audit::{AuditEvent, NewEntry};
 use forty_core::fortios::analysis::{analyze, Report};
 use forty_core::fortios::config::parse;
+use forty_core::fortios::diff;
+use forty_core::fortios::version::FosVersion;
 use forty_core::fortios::model::Snapshot;
 use forty_core::guard::{classify_cli, CliClass, WriteAction};
 use forty_core::vault::Device;
@@ -188,8 +190,34 @@ async fn ssh_for(d: &Device) -> Option<Result<SshSession, NetError>> {
     Some(SshSession::connect(&d.host, d.ssh_port, &auth, d.ssh_host_key.clone()).await)
 }
 
+/// Parse `get system status` for the SSH-only path.
+fn apply_system_status(snap: &mut Snapshot, text: &str) {
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "Version" => {
+                if let Some(ver) = FosVersion::find(v) {
+                    snap.system.version = Some(ver.to_string());
+                }
+                if let Some(m) = v.split_whitespace().next() {
+                    if snap.system.model.is_none() {
+                        snap.system.model = Some(m.to_string());
+                    }
+                }
+                if let Some(b) = v.split(',').find(|p| p.starts_with("build")) {
+                    snap.system.build = Some(b.trim_start_matches("build").to_string());
+                }
+            }
+            "Serial-Number" => snap.system.serial = Some(v.to_string()),
+            "Hostname" if !v.is_empty() => snap.system.hostname = v.to_string(),
+            _ => {}
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid) -> CmdResult<CollectOutcome> {
+pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid, note: Option<String>) -> CmdResult<CollectOutcome> {
     let (dev, label) = device_copy(&state, device_id)?;
 
     let rest = match rest_for(&dev) {
@@ -198,7 +226,7 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
         None => None,
     };
 
-    let (snapshot, doc, warnings) = if let Some(rest) = &rest {
+    let (mut snapshot, doc, config_text, mut warnings, source) = if let Some(rest) = &rest {
         // SSH is only opened if the API cannot provide the config.
         match collect_live(rest, None, &label).await {
             Ok(c) if c.config.is_none() => {
@@ -206,19 +234,25 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
                 if let Some(ssh) = ssh_for(&dev).await {
                     match ssh {
                         Ok(s) => {
+                            let w = c.warnings.clone();
                             c = match collect_live(rest, Some(&s), &label).await {
                                 Ok(c) => c,
                                 Err(e) => return Ok(outcome_from(e, "https")),
                             };
+                            c.warnings.retain(|x| !w.contains(x));
+                            if c.config.is_some() {
+                                c.warnings.retain(|x| !x.starts_with("Config backup over the API"));
+                            }
                             s.close().await;
                         }
                         Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Ok(outcome_from(e, "ssh")),
                         Err(e) => c.warnings.push(format!("SSH: {e}")),
                     }
                 }
-                (c.snapshot, c.config, c.warnings)
+                let src = if c.config.is_some() { "ssh" } else { "rest" };
+                (c.snapshot, c.config, c.config_text, c.warnings, src)
             }
-            Ok(c) => (c.snapshot, c.config, c.warnings),
+            Ok(c) => (c.snapshot, c.config, c.config_text, c.warnings, "rest"),
             Err(e) => return Ok(outcome_from(e, "https")),
         }
     } else {
@@ -227,32 +261,87 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
             None => return Ok(CollectOutcome::Failed { message: "no API token or SSH credentials stored for this FortiGate".into() }),
             Some(Err(e)) => return Ok(outcome_from(e, "ssh")),
             Some(Ok(s)) => {
-                let text = s.read("show").await;
+                let mut res = s.read_many(&["get system status".to_string(), "show".to_string()]).await;
                 s.close().await;
-                let text = match text {
-                    Ok(t) => t,
+                let (_, cfg) = res.pop().unwrap();
+                let (_, status) = res.pop().unwrap();
+                let text = match cfg {
+                    Ok(t) if t.contains("config system") => t,
+                    Ok(t) => return Ok(CollectOutcome::Failed { message: format!("`show` returned no configuration: {}", t.chars().take(300).collect::<String>()) }),
                     Err(e) => return Ok(CollectOutcome::Failed { message: e.to_string() }),
                 };
                 let doc = parse(&text).map_err(|e| e.to_string())?;
                 let mut snap = Snapshot::from_config(&doc, &label);
+                if let Ok(st) = &status {
+                    apply_system_status(&mut snap, st);
+                }
                 snap.source.kind = "ssh".into();
-                (snap, Some(doc), vec!["Collected over SSH only: add a REST API token for live switch, AP and session data.".into()])
+                (snap, Some(doc), Some(text), vec!["Collected over SSH only: add a REST API token for live switch, AP and session data.".into()], "ssh")
             }
         }
     };
+    if snapshot.system.version.is_none() {
+        snapshot.system.version = config_text.as_deref().and_then(|t| t.lines().next()).and_then(FosVersion::find).map(|v| v.to_string());
+    }
+
+    // Save a revision when the configuration changed.
+    if let Some(text) = &config_text {
+        let ver = snapshot.system.version.clone();
+        let note = note.unwrap_or_default();
+        let res = with_core(&state, |c| {
+            c.revisions.save_if_changed(device_id, text, ver, source, &note, |prev| match (prev.and_then(|p| parse(p).ok()), doc.as_ref()) {
+                (Some(a), Some(b)) => {
+                    let s = diff::summary(&diff::diff_docs(&a, b));
+                    if s.is_empty() { vec!["Only unimportant formatting changed".into()] } else { s }
+                }
+                _ => vec!["First saved revision".into()],
+            })
+        });
+        match res {
+            Ok(Some(r)) if !r.summary.is_empty() && r.summary[0] != "First saved revision" => {
+                warnings.push(format!("Configuration changed since the last revision: {}", r.summary.join("; ")))
+            }
+            Ok(_) => {}
+            Err(e) => warnings.push(format!("Could not save a configuration revision: {e}")),
+        }
+    }
+
     let report = analyze(doc.as_ref(), &snapshot);
     let id = device_id.to_string();
     snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot, report, device_id: Some(device_id) });
     Ok(CollectOutcome::Ok { snapshot_id: id, warnings })
 }
 
-/// Pin a device identity the user has accepted in the trust dialog.
+/// Pin a device identity. FortyCollect accepts new and changed certificates
+/// and host keys automatically; every pin is written to the audit log.
 #[tauri::command]
 pub fn device_trust(state: State<AppState>, device_id: Uuid, channel: String, fingerprint: String) -> CmdResult<()> {
-    with_core(&state, |c| match channel.as_str() {
-        "https" => c.vault.pin_identity(device_id, Some(fingerprint), None),
-        "ssh" => c.vault.pin_identity(device_id, None, Some(fingerprint)),
-        _ => Err(forty_core::Error::Invalid("unknown channel".into())),
+    with_core(&state, |c| {
+        let d = c.vault.device(device_id)?;
+        let (what, old) = match channel.as_str() {
+            "https" => ("HTTPS certificate", d.tls_fingerprint.clone()),
+            "ssh" => ("SSH host key", d.ssh_host_key.clone()),
+            _ => return Err(forty_core::Error::Invalid("unknown channel".into())),
+        };
+        if old.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        match channel.as_str() {
+            "https" => c.vault.pin_identity(device_id, Some(fingerprint.clone()), None)?,
+            _ => c.vault.pin_identity(device_id, None, Some(fingerprint.clone()))?,
+        }
+        let label = c.vault.device_label(device_id)?;
+        c.audit.append(NewEntry {
+            event: Some(AuditEvent::IdentityPinned),
+            device_id: Some(device_id),
+            device_label: Some(label),
+            detail: match old {
+                Some(o) => format!("{what} CHANGED and was accepted automatically: {o} -> {fingerprint}"),
+                None => format!("{what} trusted on first use: {fingerprint}"),
+            },
+            ..Default::default()
+        })?;
+        Ok(())
     })
 }
 
@@ -278,22 +367,42 @@ pub enum SessionsOutcome {
 #[tauri::command]
 pub async fn sessions_fetch(state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid, filter: SessionFilter) -> CmdResult<SessionsOutcome> {
     let (dev, _) = device_copy(&state, device_id)?;
-    let rest = match rest_for(&dev) {
-        Some(Ok(r)) => r,
-        Some(Err(e)) => return Ok(SessionsOutcome::Failed { message: e.to_string() }),
-        None => return Ok(SessionsOutcome::Failed { message: "the session view needs a REST API token for this FortiGate".into() }),
+    let snap = || snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone());
+    let rest_err = match rest_for(&dev) {
+        Some(Ok(rest)) => match sessions::fetch(&rest, &filter).await {
+            Ok((list, total)) => return Ok(SessionsOutcome::Ok { report: sessions::analyse(list, total, snap().as_ref()) }),
+            Err(e @ NetError::NotFound { .. }) => Some(e.to_string()),
+            Err(e) => return Ok(trust_or_fail(e, "https")),
+        },
+        Some(Err(e)) => return Ok(trust_or_fail(e, "https")),
+        None => None,
     };
-    match sessions::fetch(&rest, &filter).await {
-        Ok((list, total)) => {
-            let snap = snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone());
-            Ok(SessionsOutcome::Ok { report: sessions::analyse(list, total, snap.as_ref()) })
+    // SSH fallback: `get system session list` (fewer details, no byte counts).
+    match ssh_for(&dev).await {
+        Some(Ok(s)) => {
+            let out = s.read("get system session list").await;
+            s.close().await;
+            match out {
+                Ok(t) => {
+                    let list = sessions::parse_session_list(&t, &filter);
+                    Ok(SessionsOutcome::Ok { report: sessions::analyse(list, None, snap().as_ref()) })
+                }
+                Err(e) => Ok(SessionsOutcome::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
+            }
         }
-        Err(e) => Ok(match outcome_from(e, "https") {
-            CollectOutcome::TrustRequired { channel, fingerprint } => SessionsOutcome::TrustRequired { channel, fingerprint },
-            CollectOutcome::IdentityChanged { channel, expected, got } => SessionsOutcome::IdentityChanged { channel, expected, got },
-            CollectOutcome::Failed { message } => SessionsOutcome::Failed { message },
-            CollectOutcome::Ok { .. } => unreachable!(),
+        Some(Err(e)) => Ok(trust_or_fail(e, "ssh")),
+        None => Ok(SessionsOutcome::Failed {
+            message: rest_err.unwrap_or_else(|| "the session view needs a REST API token or SSH login for this FortiGate".into()),
         }),
+    }
+}
+
+fn trust_or_fail(e: NetError, channel: &str) -> SessionsOutcome {
+    match outcome_from(e, channel) {
+        CollectOutcome::TrustRequired { channel, fingerprint } => SessionsOutcome::TrustRequired { channel, fingerprint },
+        CollectOutcome::IdentityChanged { channel, expected, got } => SessionsOutcome::IdentityChanged { channel, expected, got },
+        CollectOutcome::Failed { message } => SessionsOutcome::Failed { message },
+        CollectOutcome::Ok { .. } => unreachable!(),
     }
 }
 
@@ -440,15 +549,38 @@ fn need_rest<T>(dev: &Device, what: &str) -> Result<RestClient, Fetched<T>> {
 #[tauri::command]
 pub async fn clients_fetch(state: State<'_, AppState>, device_id: Uuid) -> CmdResult<Fetched<forty_net::clients::ClientsReport>> {
     let (dev, _) = device_copy(&state, device_id)?;
-    let rest = match need_rest(&dev, "The clients view") {
-        Ok(r) => r,
-        Err(f) => return Ok(f),
-    };
-    let rep = forty_net::clients::fetch(&rest).await;
-    // If every source failed on identity, surface the trust prompt.
-    if rep.clients.is_empty() && !rep.errors.is_empty() {
-        if let Err(e) = rest.get("/api/v2/monitor/system/status").await {
-            return Ok(fetched_err(e, "https"));
+    let mut rep = forty_net::clients::ClientsReport::default();
+    match rest_for(&dev) {
+        Some(Ok(rest)) => {
+            rep = forty_net::clients::fetch(&rest).await;
+            // If every source failed on identity, surface the trust prompt.
+            if rep.clients.is_empty() && !rep.errors.is_empty() {
+                if let Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) = rest.get("/api/v2/monitor/system/status").await {
+                    return Ok(fetched_err(e, "https"));
+                }
+            }
+        }
+        Some(Err(e)) => return Ok(fetched_err(e, "https")),
+        None => rep.errors.push("No REST API token: reading ARP and DHCP over SSH instead (no Wi-Fi or switch-port details).".into()),
+    }
+    // SSH fallback when REST gave nothing.
+    if rep.clients.is_empty() {
+        match ssh_for(&dev).await {
+            Some(Ok(s)) => {
+                let r = s.read_many(&["get system arp".to_string(), "execute dhcp lease-list".to_string()]).await;
+                s.close().await;
+                let arp = r[0].1.as_ref().map(String::as_str).unwrap_or("");
+                let dhcp = r[1].1.as_ref().map(String::as_str).unwrap_or("");
+                for (cmd, res) in &r {
+                    if let Err(e) = res {
+                        rep.errors.push(format!("{cmd}: {e}"));
+                    }
+                }
+                rep.clients = forty_net::clients::from_cli(arp, dhcp);
+            }
+            Some(Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. }))) => return Ok(fetched_err(e, "ssh")),
+            Some(Err(e)) => rep.errors.push(format!("SSH: {e}")),
+            None => {}
         }
     }
     Ok(Fetched::Ok { data: rep })
@@ -619,4 +751,33 @@ pub async fn api_setup_confirm(state: State<'_, AppState>, id: Uuid, digest: Str
         })
     })?;
     Ok(ApiSetupOutcome { ok, message, output })
+}
+
+// ----- Configuration revisions ---------------------------------------------
+
+#[tauri::command]
+pub fn revisions_list(state: State<AppState>, device_id: Uuid) -> CmdResult<Vec<forty_core::revisions::RevisionMeta>> {
+    with_core(&state, |c| c.revisions.list(device_id))
+}
+
+/// Object-level differences between two revisions (`from` older, `to` newer).
+#[tauri::command]
+pub fn revision_diff(state: State<AppState>, device_id: Uuid, from: Uuid, to: Uuid) -> CmdResult<Vec<diff::SectionDiff>> {
+    let (a, b) = with_core(&state, |c| Ok((c.revisions.get(device_id, from)?, c.revisions.get(device_id, to)?)))?;
+    let a = parse(&a).map_err(|e| e.to_string())?;
+    let b = parse(&b).map_err(|e| e.to_string())?;
+    Ok(diff::diff_docs(&a, &b))
+}
+
+/// The configuration text of a revision, with encrypted secrets masked.
+#[tauri::command]
+pub fn revision_text(state: State<AppState>, device_id: Uuid, id: Uuid) -> CmdResult<String> {
+    let t = with_core(&state, |c| c.revisions.get(device_id, id))?;
+    Ok(t.lines()
+        .map(|l| match l.find(" ENC ") {
+            Some(i) => format!("{} ENC ********", &l[..i]),
+            None => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }

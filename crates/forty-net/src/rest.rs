@@ -152,7 +152,7 @@ impl RestClient {
         u
     }
 
-    async fn check(resp: reqwest::Response) -> Result<reqwest::Response, NetError> {
+    async fn check(resp: reqwest::Response, path: &str) -> Result<reqwest::Response, NetError> {
         let st = resp.status();
         if st.is_success() {
             return Ok(resp);
@@ -163,7 +163,7 @@ impl RestClient {
             403 => NetError::Auth(
                 "access denied: check the API user's profile and that this PC is in its trusted hosts".into(),
             ),
-            404 => NetError::NotFound,
+            404 => NetError::NotFound { path: path.split('?').next().unwrap_or(path).to_string() },
             _ => NetError::Http { status: st.as_u16(), body: body.chars().take(400).collect() },
         })
     }
@@ -180,7 +180,7 @@ impl RestClient {
             .send()
             .await
             .map_err(|e| self.map_send_err(e))?;
-        let resp = Self::check(resp).await?;
+        let resp = Self::check(resp, path).await?;
         resp.json().await.map_err(|e| NetError::Other(format!("bad JSON from {path}: {e}")))
     }
 
@@ -195,8 +195,37 @@ impl RestClient {
             .send()
             .await
             .map_err(|e| self.map_send_err(e))?;
-        let resp = Self::check(resp).await?;
+        let resp = Self::check(resp, path).await?;
         resp.text().await.map_err(|e| NetError::Other(e.to_string()))
+    }
+
+    /// Download the configuration backup. FortiOS 7.6 and later only accept
+    /// POST for this read-only call (GET answers 405), older releases GET.
+    pub async fn backup_config(&self, post_first: bool) -> Result<String, NetError> {
+        const PATH: &str = "/api/v2/monitor/system/config/backup";
+        let try_post = || async {
+            let resp = self
+                .http
+                .post(self.url(PATH))
+                .bearer_auth(self.token.as_str())
+                .json(&serde_json::json!({ "destination": "file", "scope": "global" }))
+                .send()
+                .await
+                .map_err(|e| self.map_send_err(e))?;
+            let resp = Self::check(resp, PATH).await?;
+            resp.text().await.map_err(|e| NetError::Other(e.to_string()))
+        };
+        if post_first {
+            return match try_post().await {
+                Ok(t) => Ok(t),
+                Err(NetError::Http { status: 405, .. }) | Err(NetError::NotFound { .. }) => self.get_text(&format!("{PATH}?scope=global")).await,
+                Err(e) => Err(e),
+            };
+        }
+        match self.get_text(&format!("{PATH}?scope=global")).await {
+            Err(NetError::Http { status: 405, .. }) | Err(NetError::NotFound { .. }) => try_post().await,
+            other => other,
+        }
     }
 
     /// Send a write. Only call this with an action released by the guard.
@@ -214,7 +243,7 @@ impl RestClient {
             req = req.json(b);
         }
         let resp = req.send().await.map_err(|e| self.map_send_err(e))?;
-        let resp = Self::check(resp).await?;
+        let resp = Self::check(resp, path).await?;
         Ok(resp.json().await.unwrap_or(Value::Null))
     }
 }

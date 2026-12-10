@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Client, ClientsReport, errText, net, SnapshotView } from "../api";
 import { Column, DataTable } from "./DataTable";
 import { useTrust } from "./TrustDialog";
@@ -20,7 +20,17 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
   const [q, setQ] = useState("");
   const [conn, setConn] = useState("all");
   const [hub, setHub] = useState<string | null>(null);
+  const [groupBy, setGroupBy] = useState<"none" | "ssid" | "vlan" | "interface" | "ap" | "switch" | "vendor">("none");
+  const [group, setGroup] = useState<string | null>(null);
+  const [showFan, setShowFan] = useState(true);
+  const [detail, setDetail] = useState<Client | null>(null);
   const ask = useTrust();
+
+  // Read the clients as soon as the view opens.
+  useEffect(() => {
+    if (v.device_id && !rep && !busy) load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [v.device_id]);
 
   const vlanOf = useMemo(() => {
     const m = new Map<string, number>();
@@ -87,8 +97,48 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
     return new Map(vl.map((x, i) => [x, x === -1 ? "#666" : PALETTE[i % PALETTE.length]]));
   }, [clients]);
 
+  const keyOf = (c: Client & { vlan: number | null }): string => {
+    switch (groupBy) {
+      case "ssid":
+        return c.ssid ?? (c.connection === "wired" ? "(wired)" : "(unknown)");
+      case "vlan":
+        return c.vlan != null ? `VLAN ${c.vlan}` : "(no VLAN)";
+      case "interface":
+        return c.interface ?? "(unknown)";
+      case "ap":
+        return c.ap ?? "(not on an AP)";
+      case "switch":
+        return c.switch ? `${c.switch}${c.port ? "" : ""}` : "(not on a FortiSwitch)";
+      case "vendor":
+        return c.vendor ?? "(unknown vendor)";
+      default:
+        return "";
+    }
+  };
+  const groups = useMemo(() => {
+    if (groupBy === "none") return [];
+    const m = new Map<string, number>();
+    for (const c of clients) m.set(keyOf(c), (m.get(keyOf(c)) ?? 0) + 1);
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clients, groupBy]);
+
+  const stats = useMemo(() => {
+    const wifi = clients.filter((c) => c.connection === "wifi");
+    return {
+      total: clients.length,
+      wifi: wifi.length,
+      wired: clients.filter((c) => c.connection === "wired").length,
+      weak: wifi.filter((c) => c.signal_dbm != null && c.signal_dbm < -72).length,
+      noIp: clients.filter((c) => !c.ip).length,
+      ssids: new Set(wifi.map((c) => c.ssid).filter(Boolean)).size,
+      vlans: new Set(clients.map((c) => c.vlan).filter((x) => x != null)).size,
+    };
+  }, [clients]);
+
   const ql = q.toLowerCase();
   const filtered = clients.filter((c) => {
+    if (group != null && groupBy !== "none" && keyOf(c) !== group) return false;
     if (conn !== "all" && c.connection !== conn) return false;
     if (hub) {
       const h = hubs.find((x) => x.id === hub);
@@ -147,8 +197,23 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
       </p>
       {err && <div className="callout callout-error">{err}</div>}
       {rep && rep.errors.length > 0 && <div className="callout callout-warn small">Some sources could not be read: {rep.errors.join("; ")}</div>}
+      {busy && !rep && <p className="muted">Reading clients from the FortiGate…</p>}
       {rep && (
         <>
+          <div className="tiles">
+            <div className="tile"><div className="tile-n">{stats.total}</div><div className="muted small">clients</div></div>
+            <div className="tile clickable" onClick={() => setConn(conn === "wifi" ? "all" : "wifi")}><div className="tile-n">{stats.wifi}</div><div className="muted small">Wi-Fi on {stats.ssids} SSID{stats.ssids === 1 ? "" : "s"}</div></div>
+            <div className="tile clickable" onClick={() => setConn(conn === "wired" ? "all" : "wired")}><div className="tile-n">{stats.wired}</div><div className="muted small">wired</div></div>
+            <div className="tile"><div className="tile-n">{stats.vlans}</div><div className="muted small">VLANs in use</div></div>
+            <div className={`tile ${stats.weak ? "tile-warn" : ""}`}><div className="tile-n">{stats.weak}</div><div className="muted small">weak Wi-Fi signal (&lt; -72 dBm)</div></div>
+            <div className="tile"><div className="tile-n">{stats.noIp}</div><div className="muted small">without an IP</div></div>
+          </div>
+          <div className="row">
+            <label className="small muted">
+              <input type="checkbox" checked={showFan} onChange={(e) => setShowFan(e.target.checked)} /> Show map
+            </label>
+          </div>
+          {showFan && (
           <div className="card fan-wrap">
             <svg viewBox={`0 0 ${W} ${H}`} className="fan" style={{ width: "100%", maxWidth: W }}>
               {shown.map((h, i) => {
@@ -199,6 +264,7 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
               {hubs.length > shown.length && <span className="muted"> Showing 60 of {hubs.length} hubs.</span>}
             </div>
           </div>
+          )}
           <div className="row">
             <input placeholder="Search MAC, IP, host, SSID, switch, port…" value={q} onChange={(e) => setQ(e.target.value)} style={{ minWidth: 320 }} />
             <select value={conn} onChange={(e) => setConn(e.target.value)}>
@@ -212,9 +278,74 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
                 Clear hub filter
               </button>
             )}
-            <span className="muted small">{filtered.length} shown</span>
+            <select value={groupBy} onChange={(e) => { setGroupBy(e.target.value as typeof groupBy); setGroup(null); }}>
+              <option value="none">No grouping</option>
+              <option value="ssid">Group by SSID</option>
+              <option value="vlan">Group by VLAN</option>
+              <option value="interface">Group by interface</option>
+              <option value="ap">Group by AP</option>
+              <option value="switch">Group by switch</option>
+              <option value="vendor">Group by vendor</option>
+            </select>
+            <span className="muted small">{filtered.length} shown · click a row for details</span>
           </div>
-          <DataTable id="clients" columns={columns} rows={filtered} rowKey={(c) => c.mac} />
+          <div className={groupBy !== "none" ? "clients-split" : ""}>
+            {groupBy !== "none" && (
+              <div className="card group-list">
+                <div className={`group-item ${group == null ? "sel" : ""}`} onClick={() => setGroup(null)}>
+                  <span className="grow">All</span> <span className="muted">{clients.length}</span>
+                </div>
+                {groups.map(([k, n]) => (
+                  <div key={k} className={`group-item ${group === k ? "sel" : ""}`} onClick={() => setGroup(group === k ? null : k)}>
+                    <span className="grow">{k}</span> <span className="muted">{n}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div>
+              <DataTable id="clients" columns={columns} rows={filtered} rowKey={(c) => c.mac} onRowClick={setDetail} />
+            </div>
+          </div>
+          {detail && (
+            <div className="drawer">
+              <div className="row">
+                <h3 className="grow">{detail.hostname ?? detail.mac}</h3>
+                <button className="btn btn-small" onClick={() => setDetail(null)}>Close</button>
+              </div>
+              <dl className="kv">
+                {([
+                  ["MAC", detail.mac],
+                  ["IP", detail.ip],
+                  ["Host name", detail.hostname],
+                  ["User", detail.user],
+                  ["Vendor", detail.vendor],
+                  ["OS", detail.os],
+                  ["Connection", detail.connection],
+                  ["Interface", detail.interface],
+                  ["VLAN", detail.vlan?.toString()],
+                  ["SSID", detail.ssid],
+                  ["AP", detail.ap],
+                  ["Band", detail.band],
+                  ["Signal", detail.signal_dbm != null ? `${detail.signal_dbm} dBm` : null],
+                  ["Switch", detail.switch],
+                  ["Port", detail.port],
+                  ["Online", detail.online == null ? null : detail.online ? "yes" : "no"],
+                  ["Seen in", detail.sources.join(", ")],
+                ] as [string, string | null | undefined][])
+                  .filter(([, val]) => val)
+                  .map(([k, val]) => (
+                    <div key={k} style={{ display: "contents" }}>
+                      <dt>{k}</dt>
+                      <dd className="mono small">{val}</dd>
+                    </div>
+                  ))}
+              </dl>
+              <div className="row">
+                {detail.ip && <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(detail.ip!)}>Copy IP</button>}
+                <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(detail.mac)}>Copy MAC</button>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

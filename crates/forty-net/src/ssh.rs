@@ -154,6 +154,49 @@ impl SshSession {
         Ok(greeting + &String::from_utf8_lossy(&out).replace("\r\n", "\n") + &rest)
     }
 
+    /// Type a script one line at a time, waiting for the prompt after each.
+    /// When FortiOS asks "Please enter current administrator password:" (7.4+
+    /// when an admin or API user is saved), answer with `admin_password`. The
+    /// password is never echoed by FortiOS and never appears in the output.
+    pub async fn run_interactive(&self, lines: &[String], admin_password: Option<&str>) -> Result<String, NetError> {
+        let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        let greeting = wait_ready(&mut ch).await?;
+        let mut out = strip_banner(&greeting);
+        let mut queue: std::collections::VecDeque<String> = lines.iter().cloned().collect();
+        queue.push_back("exit".into());
+        while let Some(line) = queue.pop_front() {
+            ch.data(format!("{line}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
+            loop {
+                let (chunk, closed) = read_until_prompt(&mut ch, Duration::from_secs(60)).await?;
+                out.push_str(&chunk);
+                if closed {
+                    return Ok(out);
+                }
+                if is_password_prompt(&chunk) {
+                    match admin_password {
+                        Some(pw) => {
+                            let mut msg = Zeroizing::new(pw.to_string());
+                            msg.push('\n');
+                            ch.data(msg.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
+                            out.push_str("<password sent>\n");
+                            continue;
+                        }
+                        None => {
+                            // Cancel the prompt and stop: the rest would be read as a password.
+                            let _ = ch.data(&b"\x03"[..]).await;
+                            out.push_str("\nFortyCollect: FortiOS asked for the administrator password, but no SSH password is stored.\n");
+                            let _ = ch.data(&b"exit\n"[..]).await;
+                            return Ok(out);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn close(self) {
         let _ = self.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
@@ -210,6 +253,40 @@ async fn wait_ready(ch: &mut russh::Channel<client::Msg>) -> Result<String, NetE
         }
     }
     Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"))
+}
+
+pub fn is_password_prompt(chunk: &str) -> bool {
+    let last = chunk.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("").to_ascii_lowercase();
+    last.contains("password") && last.ends_with(':')
+}
+
+/// Read until the console shows a prompt (`#`, `$` or a password question),
+/// goes quiet for 3 s, or closes. Returns the text and whether it closed.
+async fn read_until_prompt(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<(String, bool), NetError> {
+    let mut out: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let until = std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(3));
+        match tokio::time::timeout_at(until, ch.wait()).await {
+            Err(_) => break,
+            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                out.extend_from_slice(&data);
+                if out.len() > MAX_OUTPUT {
+                    return Err(NetError::Other("command output too large".into()));
+                }
+                let text = String::from_utf8_lossy(&out);
+                let last = text.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
+                if is_password_prompt(&text) || ((last.ends_with('#') || last.ends_with('$')) && text.ends_with(' ')) {
+                    break;
+                }
+            }
+            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                return Ok((String::from_utf8_lossy(&out).replace("\r\n", "\n"), true));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok((String::from_utf8_lossy(&out).replace("\r\n", "\n"), false))
 }
 
 async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<String, NetError> {
@@ -296,7 +373,13 @@ pub fn parse_api_key(output: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_errors, parse_api_key, strip_banner};
+    use super::{detect_errors, is_password_prompt, parse_api_key, strip_banner};
+
+    #[test]
+    fn spots_password_prompt() {
+        assert!(is_password_prompt("next\nFGT (fortycollect) # Please enter current administrator password: "));
+        assert!(!is_password_prompt("FGT (fortycollect) # set comments \"password: none\"\nFGT (fortycollect) # "));
+    }
 
     #[test]
     fn finds_new_api_key() {

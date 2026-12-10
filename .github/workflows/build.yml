@@ -1,6 +1,6 @@
 name: Build installers
 
-# Builds the Windows (MSI + NSIS) and macOS (universal DMG) installers.
+# Builds the Windows (MSI + NSIS) installer and portable zips and publishes them as a pre-release.
 # Runs on demand, and on version tags (v*) where it also creates a draft release.
 on:
   workflow_dispatch:
@@ -78,3 +78,20 @@ jobs:
           name: FortyCollect-${{ steps.pkg.outputs.version }}-${{ runner.os }}
           path: out/*.zip
           if-no-files-found: error
+      # A pre-release per version gives a stable download page (and a direct
+      # link that works without opening the Actions run). Re-running the same
+      # version replaces the files.
+      - name: Publish pre-release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.pkg.outputs.version }}"
+          $tag = "v$v"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag out/*.zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "FortyCollect $v" --notes "Windows installer and portable build of FortyCollect $v."
+          } else {
+            gh release upload $tag out/*.zip --repo $env:GITHUB_REPOSITORY --clobber
+          }

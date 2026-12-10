@@ -333,7 +333,7 @@ fn policy_checks(c: &mut Ctx) {
                 "Logging",
                 format!("Policy {label} does not log traffic"),
                 "Without traffic logs you can't troubleshoot or investigate incidents on this rule.",
-                vec![format!("logtraffic disable")],
+                vec!["logtraffic disable".to_string()],
                 Some(vec![
                     "config firewall policy".into(),
                     format!("    edit {}", p.id),

@@ -94,6 +94,22 @@ pub struct StagedWrite {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+    /// What the write is for. Only the backend sets a purpose other than
+    /// `Write`; the UI's staging command always stages plain writes.
+    #[serde(default)]
+    pub purpose: Purpose,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    /// A change the user prepared. Needs write mode.
+    #[default]
+    Write,
+    /// Creating the read-only REST API user FortyCollect itself connects
+    /// with. Offered right after an SSH connect, so it does not need write
+    /// mode, but it is still staged, shown in full and confirmed by digest.
+    ApiUserSetup,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +176,14 @@ impl Guard {
         self.stage_at(target, action, reason, OffsetDateTime::now_utc())
     }
 
+    /// Stage the API-user setup script (see [`Purpose::ApiUserSetup`]).
+    pub fn stage_api_setup(&mut self, target: Target, action: WriteAction, reason: &str) -> Result<StagedWrite> {
+        let mut s = self.stage_at(target, action, reason, OffsetDateTime::now_utc())?;
+        s.purpose = Purpose::ApiUserSetup;
+        self.pending.insert(s.id, s.clone());
+        Ok(s)
+    }
+
     pub fn stage_at(
         &mut self,
         target: Target,
@@ -179,6 +203,7 @@ impl Guard {
             reason: reason.to_string(),
             created_at: now,
             expires_at: now + STAGE_TTL,
+            purpose: Purpose::Write,
         };
         self.pending.insert(staged.id, staged.clone());
         Ok(staged)
@@ -190,7 +215,16 @@ impl Guard {
     }
 
     pub fn confirm_at(&mut self, id: Uuid, digest: &str, now: OffsetDateTime) -> Result<StagedWrite> {
-        if self.mode_at(now) == Mode::ReadOnly {
+        self.confirm_purpose_at(id, digest, Purpose::Write, now)
+    }
+
+    /// Confirm a staged write of a given purpose. Plain writes need write mode.
+    pub fn confirm_purpose(&mut self, id: Uuid, digest: &str, purpose: Purpose) -> Result<StagedWrite> {
+        self.confirm_purpose_at(id, digest, purpose, OffsetDateTime::now_utc())
+    }
+
+    pub fn confirm_purpose_at(&mut self, id: Uuid, digest: &str, purpose: Purpose, now: OffsetDateTime) -> Result<StagedWrite> {
+        if purpose == Purpose::Write && self.mode_at(now) == Mode::ReadOnly {
             return Err(Error::ReadOnly(
                 "write mode is off. Enable write mode first, then confirm again".into(),
             ));
@@ -199,6 +233,9 @@ impl Guard {
             .pending
             .get(&id)
             .ok_or_else(|| Error::NotFound("staged command (it may have expired)".into()))?;
+        if staged.purpose != purpose {
+            return Err(Error::ReadOnly("this staged command can't be confirmed here".into()));
+        }
         if staged.expires_at <= now {
             self.pending.remove(&id);
             return Err(Error::ReadOnly("the staged command expired; stage it again".into()));
@@ -489,6 +526,22 @@ mod tests {
         let ok = g.confirm(s.id, &s.digest).unwrap();
         assert_eq!(ok.action, cli());
         assert!(g.confirm(s.id, &s.digest).is_err());
+    }
+
+    #[test]
+    fn api_setup_needs_no_write_mode_but_cannot_pass_as_write() {
+        let mut g = Guard::new();
+        let s = g.stage_api_setup(target(), cli(), "api user").unwrap();
+        // The normal write path refuses it, even when armed.
+        g.arm(5).unwrap();
+        assert!(g.confirm(s.id, &s.digest).is_err());
+        g.disarm();
+        let s = g.stage_api_setup(target(), cli(), "api user").unwrap();
+        assert!(g.confirm_purpose(s.id, "bad", Purpose::ApiUserSetup).is_err());
+        assert!(g.confirm_purpose(s.id, &s.digest, Purpose::ApiUserSetup).is_ok());
+        // And a plain write can't be confirmed through the setup path.
+        let w = g.stage(target(), cli(), "").unwrap();
+        assert!(g.confirm_purpose(w.id, &w.digest, Purpose::ApiUserSetup).is_err());
     }
 
     #[test]

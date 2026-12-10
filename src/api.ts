@@ -534,7 +534,16 @@ export const net = {
   clientsFetch: (deviceId: string) => invoke<Fetched<ClientsReport>>("clients_fetch", { deviceId }),
   logsFetch: (deviceId: string, query: LogQuery) => invoke<Fetched<LogPage>>("logs_fetch", { deviceId, query }),
   lldpCheck: (deviceId: string) => invoke<Fetched<LldpReport>>("lldp_check", { deviceId }),
+  apiSetupStage: (deviceId: string) => invoke<StagedWrite>("api_setup_stage", { deviceId }),
+  apiSetupConfirm: (id: string, digest: string) => invoke<ApiSetupOutcome>("api_setup_confirm", { id, digest }),
 };
+
+/** Result of creating the read-only API user. The key itself never reaches the UI. */
+export interface ApiSetupOutcome {
+  ok: boolean;
+  message: string;
+  output: string;
+}
 
 export function fmtBytes(n: number | null | undefined): string {
   if (n == null) return "";

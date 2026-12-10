@@ -9,9 +9,9 @@ async fn main() {
     let auth = SshAuth { username: a[3].clone(), password: Some(Zeroizing::new(a[4].clone())), private_key: None };
     match SshSession::connect(&a[1], a[2].parse().unwrap(), &auth, a.get(5).cloned()).await {
         Ok(s) => {
-            println!("read: {:?}", s.read("get system status").await.map(|o| o.chars().take(60).collect::<String>()));
+            println!("read: {:?}", s.read("get system status").await);
             println!("blocked: {:?}", s.read("execute reboot").await.err());
-            println!("script: {:?}", s.run_script(&["echo one".into(), "echo two".into()], 0).await.map(|o| o.chars().take(200).collect::<String>()));
+            println!("script: {:?}", s.run_script(&["config system global".into(), "end".into(), "execute api-user generate-key fc".into()], 0).await);
             s.close().await;
         }
         Err(e) => println!("ERR {e:?}"),

@@ -486,3 +486,123 @@ pub async fn lldp_check(state: State<'_, AppState>, snaps: State<'_, Snapshots>,
     s.close().await;
     Ok(Fetched::Ok { data: rep })
 }
+
+// ----- REST API user auto-setup over SSH -----------------------------------
+
+pub const API_USER: &str = "fortycollect";
+
+/// The exact CLI that creates (or updates) the read-only API user and
+/// generates its key. In multi-VDOM mode API users are global objects.
+pub fn api_setup_lines(vdom_mode: bool, vdoms: &[String]) -> Vec<String> {
+    let vd: Vec<String> = if vdoms.is_empty() { vec!["root".into()] } else { vdoms.to_vec() };
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut body = vec![
+        "config system api-user".to_string(),
+        format!("    edit {}", q(API_USER)),
+        "        set comments \"Read-only REST API user for FortyCollect\"".to_string(),
+        "        set accprofile \"super_admin_readonly\"".to_string(),
+        format!("        set vdom {}", vd.iter().map(|v| q(v)).collect::<Vec<_>>().join(" ")),
+        "    next".to_string(),
+        "end".to_string(),
+        format!("execute api-user generate-key {API_USER}"),
+    ];
+    if vdom_mode {
+        body = std::iter::once("config global".to_string())
+            .chain(body.into_iter().map(|l| format!("    {l}")))
+            .chain(std::iter::once("end".to_string()))
+            .collect();
+    }
+    body
+}
+
+/// Stage the API-user setup for a device that is reachable over SSH.
+#[tauri::command]
+pub fn api_setup_stage(state: State<AppState>, snaps: State<Snapshots>, device_id: Uuid) -> CmdResult<forty_core::guard::StagedWrite> {
+    let snap = snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone());
+    with_core(&state, |c| {
+        let d = c.vault.device(device_id)?;
+        if d.credentials.ssh_username.is_none() || (d.credentials.ssh_password.is_none() && d.credentials.ssh_private_key.is_none()) {
+            return Err(forty_core::Error::Invalid("SSH credentials are needed to create the API user".into()));
+        }
+        let (vdom_mode, vdoms) = match &snap {
+            Some(s) if s.system.vdom_mode => (true, s.system.vdoms.clone()),
+            _ => (false, vec![d.vdom.clone().unwrap_or_else(|| "root".into())]),
+        };
+        let target = forty_core::guard::Target {
+            device_id,
+            label: c.vault.device_label(device_id)?,
+            host: d.host.clone(),
+            api_port: d.api_port,
+            ssh_port: d.ssh_port,
+            ssh_username: d.credentials.ssh_username.clone(),
+        };
+        let action = WriteAction::Cli { lines: api_setup_lines(vdom_mode, &vdoms), hold_secs: 0 };
+        let s = c.guard.stage_api_setup(target, action, "Create read-only REST API user for FortyCollect")?;
+        c.audit.append(NewEntry {
+            event: Some(AuditEvent::Staged),
+            device_id: Some(device_id),
+            device_label: Some(s.target.label.clone()),
+            staged_id: Some(s.id),
+            rendered: Some(s.rendered.clone()),
+            digest: Some(s.digest.clone()),
+            detail: "API user setup offered after SSH connect".into(),
+        })?;
+        Ok(s)
+    })
+}
+
+#[derive(Serialize)]
+pub struct ApiSetupOutcome {
+    pub ok: bool,
+    pub message: String,
+    /// CLI output with the generated key replaced by a placeholder.
+    pub output: String,
+}
+
+/// Run the staged API-user setup, store the generated key in the vault and
+/// never return it to the UI.
+#[tauri::command]
+pub async fn api_setup_confirm(state: State<'_, AppState>, id: Uuid, digest: String) -> CmdResult<ApiSetupOutcome> {
+    let (staged, dev) = with_core(&state, |c| {
+        let s = c.guard.confirm_purpose(id, &digest, forty_core::guard::Purpose::ApiUserSetup)?;
+        c.audit.append(NewEntry {
+            event: Some(AuditEvent::Confirmed),
+            device_id: Some(s.target.device_id),
+            device_label: Some(s.target.label.clone()),
+            staged_id: Some(s.id),
+            rendered: Some(s.rendered.clone()),
+            digest: Some(s.digest.clone()),
+            detail: "API user setup confirmed by user in pop-up".into(),
+        })?;
+        let d = c.vault.device(s.target.device_id)?.clone();
+        Ok((s, d))
+    })?;
+    let raw = execute_write(&dev, &staged.action).await;
+    let (ok, message, output) = match raw {
+        Err(e) => (false, e.clone(), e),
+        Ok(out) => match forty_net::ssh::parse_api_key(&out) {
+            Some(key) => {
+                let redacted = out.replace(&key, "<API key stored in the vault>");
+                let key = forty_core::vault::Secret::new(key);
+                with_core(&state, |c| c.vault.set_api_token(dev.id, key))?;
+                (true, format!("API user \"{API_USER}\" created and its key stored encrypted. Connecting over HTTPS now."), redacted)
+            }
+            None => {
+                let errs = forty_net::ssh::detect_errors(&out);
+                (false, if errs.is_empty() { "FortiOS did not print a new API key.".into() } else { errs.join("; ") }, out)
+            }
+        },
+    };
+    with_core(&state, |c| {
+        c.audit.append(NewEntry {
+            event: Some(if ok { AuditEvent::Sent } else { AuditEvent::Failed }),
+            device_id: Some(dev.id),
+            device_label: Some(staged.target.label.clone()),
+            staged_id: Some(staged.id),
+            rendered: None,
+            digest: Some(staged.digest.clone()),
+            detail: format!("API user setup: {message}; output: {}", output.chars().take(2000).collect::<String>()),
+        })
+    })?;
+    Ok(ApiSetupOutcome { ok, message, output })
+}

@@ -403,6 +403,15 @@ impl Vault {
         self.save()
     }
 
+    /// Store a REST API token created on the device (API-user auto-setup).
+    pub fn set_api_token(&mut self, id: Uuid, token: Secret) -> Result<()> {
+        if token.is_empty() {
+            return Err(Error::Invalid("empty API token".into()));
+        }
+        self.device_mut(id)?.credentials.api_token = Some(token);
+        self.save()
+    }
+
     pub fn delete_device(&mut self, id: Uuid) -> Result<()> {
         for c in &mut self.data.customers {
             for s in &mut c.sites {

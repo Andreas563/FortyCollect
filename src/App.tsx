@@ -8,6 +8,7 @@ import { Logs } from "./components/Logs";
 import { Policies } from "./components/Policies";
 import { SwitchPorts } from "./components/SwitchPorts";
 import { ChangesBar, ChangesProvider } from "./changes";
+import { ApiSetupModal, apiSetupSkipped } from "./components/ApiSetupModal";
 import { ConfirmWriteModal } from "./components/ConfirmWriteModal";
 import { Fleet, useCollect } from "./components/Fleet";
 import { Inventory } from "./components/Inventory";
@@ -76,6 +77,7 @@ function Shell() {
   const onArmReq = useCallback(() => setArming(true), []);
   const [conn, setConn] = useState<ConnState>({});
   const [manage, setManage] = useState<ManageSel>({ kind: "none" });
+  const [apiSetup, setApiSetup] = useState<{ staged: StagedWrite; d: DeviceSummary; label: string } | null>(null);
   const collect = useCollect();
 
   const reload = useCallback(async () => {
@@ -131,6 +133,14 @@ function Shell() {
             setView("overview");
           }
           if (o.warnings.length) setToast(`Connected with ${o.warnings.length} warning(s): ${o.warnings.slice(0, 2).join("; ")}`);
+          // SSH-only device: offer to create a read-only REST API user.
+          const hasSsh = !!d.ssh_username && (d.has_ssh_password || d.has_ssh_key);
+          if (openAfter && !d.has_api_token && hasSsh && !apiSetupSkipped(d.id)) {
+            net
+              .apiSetupStage(d.id)
+              .then((staged) => setApiSetup({ staged, d, label }))
+              .catch((e) => setToast(`API user setup not offered: ${errText(e)}`));
+          }
         } else {
           const msg = o.status === "failed" ? o.message : "The FortiGate's identity was not trusted.";
           setConn((c) => ({ ...c, [d.id]: { error: msg } }));
@@ -305,6 +315,24 @@ function Shell() {
           onClose={(r) => {
             setStaged(null);
             if (r) setResult({ title: r.sent ? (r.errors.length ? "Sent with FortiOS errors" : "Sent") : "Not sent", text: [r.message, ...r.errors, "", r.output].join("\n") });
+          }}
+        />
+      )}
+      {apiSetup && (
+        <ApiSetupModal
+          staged={apiSetup.staged}
+          onClose={(r) => {
+            const { d, label } = apiSetup;
+            setApiSetup(null);
+            if (!r) return;
+            if (r.ok) {
+              setToast(`${d.name}: ${r.message}`);
+              reload()
+                .then(() => connect({ ...d, has_api_token: true }, label, true))
+                .catch((e) => setToast(errText(e)));
+            } else {
+              setResult({ title: "API user was not set up", text: [r.message, "", r.output].join("\n") });
+            }
           }}
         />
       )}

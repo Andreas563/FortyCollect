@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 /// How long a staged write stays valid.
 pub const STAGE_TTL: Duration = Duration::minutes(5);
 /// Longest time write mode can stay armed.
-pub const MAX_ARM: Duration = Duration::minutes(30);
+pub const MAX_ARM: Duration = Duration::hours(8);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -318,6 +318,17 @@ const SAFE_PREFIXES: &[&str] = &[
     "execute switch-controller get-physical-conn",
     "execute log display",
     "execute dhcp lease-list",
+    "diagnose switch-controller switch-info lldp",
+    "diagnose switch-controller switch-info mac-table",
+    "diagnose switch-controller switch-info port-stats",
+    "diagnose switch-controller switch-info poe",
+    "diagnose switch-controller switch-info 802.1x",
+    "diagnose wireless-controller wlac -d sta",
+    "diagnose sys ha status",
+    "diagnose sys ha checksum",
+    "diagnose sys top-summary",
+    "diagnose hardware sysinfo memory",
+    "diagnose ips anomaly list",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -350,6 +361,21 @@ pub fn classify_cli(line: &str) -> CliClass {
     let lower = cmd.to_ascii_lowercase();
     if lower.contains(';') {
         return CliClass::Write("contains ';'".into());
+    }
+    // `sudo <global|vdom> <command>` runs a command in another context; it is
+    // a read exactly when the wrapped command is.
+    if let Some(rest) = lower.strip_prefix("sudo ") {
+        let mut it = rest.splitn(2, ' ');
+        let ctx = it.next().unwrap_or("");
+        let inner = it.next().unwrap_or("");
+        if ctx.is_empty() || !ctx.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+            return CliClass::Write("`sudo` needs a VDOM name or `global`".into());
+        }
+        let inner_full = match &filter {
+            Some(f) => format!("{inner} | {f}"),
+            None => inner.to_string(),
+        };
+        return classify_cli(&inner_full);
     }
     let first = lower.split(' ').next().unwrap_or("");
     match first {
@@ -454,6 +480,15 @@ mod tests {
     }
 
     #[test]
+    fn sudo_wraps_reads_only() {
+        assert_eq!(classify_cli("sudo root diagnose switch-controller switch-info lldp neighbors-summary S1"), CliClass::Read);
+        assert_eq!(classify_cli("sudo global get system status"), CliClass::Read);
+        assert!(matches!(classify_cli("sudo root execute reboot"), CliClass::Write(_)));
+        assert!(matches!(classify_cli("sudo root config system global"), CliClass::Write(_)));
+        assert!(matches!(classify_cli("sudo"), CliClass::Write(_)));
+    }
+
+    #[test]
     fn expiry() {
         let mut g = Guard::new();
         let t0 = OffsetDateTime::now_utc();
@@ -462,7 +497,7 @@ mod tests {
         assert!(g.confirm_at(s.id, &s.digest, t0 + Duration::minutes(6)).is_err());
         g.arm_at(1, t0).unwrap();
         assert_eq!(g.mode_at(t0 + Duration::minutes(2)), Mode::ReadOnly);
-        assert!(g.arm_at(31, t0).is_err());
+        assert!(g.arm_at(481, t0).is_err());
         assert!(g.arm_at(0, t0).is_err());
     }
 

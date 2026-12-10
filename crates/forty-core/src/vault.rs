@@ -98,6 +98,25 @@ pub struct Customer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VaultData {
     pub customers: Vec<Customer>,
+    /// Saved, unsent changes. Stored encrypted with the rest of the vault.
+    #[serde(default)]
+    pub drafts: Vec<Draft>,
+}
+
+/// A change the user prepared but has not pushed. It holds only CLI text,
+/// never credentials.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Draft {
+    pub id: String,
+    /// The vault device it targets, or None for an offline config file.
+    pub device_id: Option<Uuid>,
+    /// Snapshot label, so drafts for config files can still be shown.
+    pub device_label: String,
+    /// Groups edits of the same object (e.g. "policy:root:12").
+    pub key: String,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub created_at: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,6 +270,19 @@ impl Vault {
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&self.data)?);
         let bytes = seal_to(&plain, &self.public_key())?;
         atomic_write(&self.path, &bytes)
+    }
+
+    pub fn drafts(&self) -> &[Draft] {
+        &self.data.drafts
+    }
+
+    /// Replace all saved drafts and write the vault.
+    pub fn set_drafts(&mut self, drafts: Vec<Draft>) -> Result<()> {
+        if drafts.len() > 10_000 {
+            return Err(Error::Invalid("too many drafts".into()));
+        }
+        self.data.drafts = drafts;
+        self.save()
     }
 
     pub fn summary(&self) -> Vec<CustomerSummary> {

@@ -101,6 +101,17 @@ impl SshSession {
         collect(&mut ch, Duration::from_secs(120)).await
     }
 
+    /// Run several read-only commands over one SSH connection (one exec
+    /// channel each, which avoids console paging). Returns each command with
+    /// its output; a failing command does not stop the rest.
+    pub async fn read_many(&self, lines: &[String]) -> Vec<(String, Result<String, NetError>)> {
+        let mut out = Vec::with_capacity(lines.len());
+        for l in lines {
+            out.push((l.clone(), self.read(l).await));
+        }
+        out
+    }
+
     /// Run a released write script in an interactive shell.
     pub async fn run_script(&self, lines: &[String]) -> Result<String, NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
@@ -137,4 +148,65 @@ async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Resul
         }
     }
     Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"))
+}
+
+/// Error lines FortiOS prints when a CLI line is rejected. FortiOS keeps going
+/// after an error inside a `config` block, so these must be read from the
+/// output to know whether a push really applied.
+const FORTIOS_ERRORS: &[&str] = &[
+    "command fail",
+    "command parse error",
+    "value parse error",
+    "entry not found in datasource",
+    "node_check_object fail",
+    "object check operation failed",
+    "unknown action",
+    "must be set",
+    "is used by other",
+    "attribute '",
+    "permission denied",
+    "invalid ",
+    "not found in table",
+    "return code -",
+];
+
+/// Lines of FortiOS CLI output that report an error, with the command that
+/// was echoed just before them when available.
+pub fn detect_errors(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last_cmd: Option<&str> = None;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if FORTIOS_ERRORS.iter().any(|e| low.contains(e)) {
+            match last_cmd {
+                Some(c) => out.push(format!("{t}  (after: {c})")),
+                None => out.push(t.to_string()),
+            }
+        } else if let Some(i) = t.find(" # ").or_else(|| t.find(") # ")) {
+            // Prompt echo, e.g. "FGT (policy) # set action accept"
+            let cmd = t[i..].trim_start_matches([')', ' ', '#']).trim();
+            if !cmd.is_empty() {
+                last_cmd = Some(cmd);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_errors;
+
+    #[test]
+    fn finds_fortios_errors() {
+        let out = "FGT # config firewall policy\nFGT (policy) # edit 5\nFGT (5) # set srcaddr \"nope\"\nentry not found in datasource\n\nvalue parse error before 'nope'\nCommand fail. Return code -3\nFGT (5) # next\nFGT (policy) # end\nFGT # exit\n";
+        let e = detect_errors(out);
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[0].contains("set srcaddr"));
+        assert!(detect_errors("FGT # config system global\nFGT (global) # set admintimeout 15\nFGT (global) # end\nFGT # exit\n").is_empty());
+    }
 }

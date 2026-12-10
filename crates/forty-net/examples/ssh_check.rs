@@ -11,7 +11,9 @@ async fn main() {
         Ok(s) => {
             println!("read: {:?}", s.read("get system status").await);
             println!("blocked: {:?}", s.read("execute reboot").await.err());
-            println!("script: {:?}", s.run_script(&["config system global".into(), "end".into(), "execute api-user generate-key fc".into()], 0).await);
+            let lines: Vec<String> = ["config system api-user", "edit \"fortycollect\"", "set accprofile \"super_admin_readonly\"", "next", "end", "execute api-user generate-key fortycollect"].map(String::from).to_vec();
+            let pw = a.get(4).map(|s| s.as_str());
+            println!("interactive: {}", s.run_interactive(&lines, pw).await.unwrap_or_else(|e| e.to_string()));
             s.close().await;
         }
         Err(e) => println!("ERR {e:?}"),

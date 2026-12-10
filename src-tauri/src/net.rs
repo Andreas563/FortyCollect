@@ -501,11 +501,16 @@ pub fn api_setup_lines(vdom_mode: bool, vdoms: &[String]) -> Vec<String> {
         format!("    edit {}", q(API_USER)),
         "        set comments \"Read-only REST API user for FortyCollect\"".to_string(),
         "        set accprofile \"super_admin_readonly\"".to_string(),
-        format!("        set vdom {}", vd.iter().map(|v| q(v)).collect::<Vec<_>>().join(" ")),
+    ];
+    // Without VDOMs FortiOS hides the vdom field ("command parse error before 'vdom'").
+    if vdom_mode {
+        body.push(format!("        set vdom {}", vd.iter().map(|v| q(v)).collect::<Vec<_>>().join(" ")));
+    }
+    body.extend([
         "    next".to_string(),
         "end".to_string(),
         format!("execute api-user generate-key {API_USER}"),
-    ];
+    ]);
     if vdom_mode {
         body = std::iter::once("config global".to_string())
             .chain(body.into_iter().map(|l| format!("    {l}")))
@@ -577,7 +582,16 @@ pub async fn api_setup_confirm(state: State<'_, AppState>, id: Uuid, digest: Str
         let d = c.vault.device(s.target.device_id)?.clone();
         Ok((s, d))
     })?;
-    let raw = execute_write(&dev, &staged.action).await;
+    let raw = match (&staged.action, ssh_for(&dev).await) {
+        (WriteAction::Cli { lines, .. }, Some(Ok(s))) => {
+            let pw = dev.credentials.ssh_password.as_ref().map(|p| p.expose().to_string()).map(Zeroizing::new);
+            let r = s.run_interactive(lines, pw.as_deref().map(|p| p.as_str())).await.map_err(|e| e.to_string());
+            s.close().await;
+            r
+        }
+        (_, Some(Err(e))) => Err(e.to_string()),
+        _ => Err("no SSH credentials stored for this FortiGate".into()),
+    };
     let (ok, message, output) = match raw {
         Err(e) => (false, e.clone(), e),
         Ok(out) => match forty_net::ssh::parse_api_key(&out) {

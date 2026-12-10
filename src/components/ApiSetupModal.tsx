@@ -73,7 +73,11 @@ export function ApiSetupModal({ staged, onClose }: Props) {
           <dt>SHA-256</dt>
           <dd className="mono small">{staged.digest}</dd>
         </dl>
-        <p className="muted">This is the complete payload. Nothing else is sent.</p>
+        <p className="muted">
+          These lines are typed one at a time. If FortiOS asks for the current administrator password, FortyCollect answers
+          with the stored SSH password for {staged.target.ssh_username ?? "this user"}. The password is not shown or logged.
+          Nothing else is sent.
+        </p>
         <pre className="payload">{staged.rendered}</pre>
         <div className="callout">
           <span>

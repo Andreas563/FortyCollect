@@ -1,6 +1,6 @@
 name: Build installers
 
-# Builds the Windows (MSI + NSIS) and macOS (universal DMG) installers.
+# Builds the Windows (MSI + NSIS) installer and portable zips and publishes them as a pre-release.
 # Runs on demand, and on version tags (v*) where it also creates a draft release.
 on:
   workflow_dispatch:
@@ -59,6 +59,7 @@ jobs:
       # Package everything as .zip so it can be downloaded where .exe/.dmg
       # downloads are blocked.
       - name: Package zips (Windows)
+        id: pkg
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -66,13 +67,31 @@ jobs:
           New-Item -ItemType Directory -Force out, pkg/installer, pkg/portable | Out-Null
           Copy-Item target/release/bundle/nsis/*.exe pkg/installer/
           Copy-Item target/release/bundle/msi/*.msi pkg/installer/
-          Copy-Item target/release/fortycollect.exe pkg/portable/FortyCollect.exe
+          Copy-Item target/release/fortycollect.exe "pkg/portable/FortyCollect_${v}_portable.exe"
           Copy-Item packaging/README-windows.txt pkg/installer/README.txt
           Copy-Item packaging/README-windows.txt pkg/portable/README.txt
           Compress-Archive -Path pkg/installer/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Installer.zip"
           Compress-Archive -Path pkg/portable/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Portable.zip"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:
-          name: FortyCollect-${{ runner.os }}
+          name: FortyCollect-${{ steps.pkg.outputs.version }}-${{ runner.os }}
           path: out/*.zip
           if-no-files-found: error
+      # A pre-release per version gives a stable download page (and a direct
+      # link that works without opening the Actions run). Re-running the same
+      # version replaces the files.
+      - name: Publish pre-release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.pkg.outputs.version }}"
+          $tag = "v$v"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag out/*.zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "FortyCollect $v" --notes "Windows installer and portable build of FortyCollect $v."
+          } else {
+            gh release upload $tag out/*.zip --repo $env:GITHUB_REPOSITORY --clobber
+          }

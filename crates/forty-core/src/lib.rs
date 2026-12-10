@@ -9,6 +9,7 @@ pub mod error;
 pub mod fortios;
 pub mod guard;
 pub mod keystore;
+pub mod revisions;
 pub mod vault;
 
 pub use error::{Error, Result};

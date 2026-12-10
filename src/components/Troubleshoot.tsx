@@ -300,7 +300,9 @@ export function Troubleshoot({ v, label }: { v: SnapshotView; label: string }) {
 
   return (
     <div className="page">
-      <h1>Troubleshoot</h1>
+      <h1>
+        Troubleshoot {s.system.version && <span className="version-badge">FortiOS {s.system.version}</span>}
+      </h1>
       <p className="muted">
         Read-only commands run at once over SSH. Commands that change debug or session state are marked <span className="tag tag-bad">push</span> and only run in write
         mode, after the pop-up with the exact lines.
@@ -371,7 +373,13 @@ export function Troubleshoot({ v, label }: { v: SnapshotView; label: string }) {
                   Copy
                 </button>
               </div>
-              <pre className="payload output">{o.text}</pre>
+              <pre className="payload output">{o.text.trim() ? o.text : "(the command printed nothing)"}</pre>
+              {/Unknown action|command parse error|Command fail/i.test(o.text) && (
+                <div className="callout callout-warn small">
+                  FortiOS rejected this command. It may be named differently on FortiOS {s.system.version ?? "this version"}; try <code>?</code> after the
+                  first words (for example <code>{o.cmd.split(" ").slice(0, 2).join(" ")} ?</code>) to list what this release accepts.
+                </div>
+              )}
             </div>
           ))}
         </div>

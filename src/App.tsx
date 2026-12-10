@@ -6,6 +6,7 @@ import { Clients } from "./components/Clients";
 import { Interfaces } from "./components/Interfaces";
 import { Logs } from "./components/Logs";
 import { Policies } from "./components/Policies";
+import { Revisions } from "./components/Revisions";
 import { SwitchPorts } from "./components/SwitchPorts";
 import { ChangesBar, ChangesProvider } from "./changes";
 import { ApiSetupModal, apiSetupSkipped } from "./components/ApiSetupModal";
@@ -35,6 +36,7 @@ type View =
   | "sessions"
   | "logs"
   | "practice"
+  | "revisions"
   | "troubleshoot"
   | "audit"
   | "security";
@@ -50,6 +52,7 @@ const DEVICE_VIEWS: [View, string][] = [
   ["sessions", "Sessions"],
   ["logs", "Logs"],
   ["practice", "Best practice"],
+  ["revisions", "Config revisions"],
   ["troubleshoot", "Troubleshoot"],
 ];
 
@@ -302,6 +305,7 @@ function Shell() {
         {active && view === "sessions" && <Sessions v={active} label={deviceLabel} />}
         {active && view === "logs" && <Logs v={active} label={deviceLabel} />}
         {active && view === "practice" && <BestPractice v={active} label={deviceLabel} />}
+        {active && view === "revisions" && <Revisions key={active.id} v={active} />}
         {active && view === "troubleshoot" && <Troubleshoot v={active} label={deviceLabel} />}
         {view === "audit" && <AuditView />}
         {view === "security" && info && <SecurityView info={info} reload={reload} />}
@@ -313,7 +317,9 @@ function Shell() {
           mode={mode}
           onArm={() => setArming(true)}
           onClose={(r) => {
+            const target = staged?.target.device_id;
             setStaged(null);
+            if (r?.sent && target) net.deviceCollect(target, "After change from FortyCollect").catch(() => undefined);
             if (r) setResult({ title: r.sent ? (r.errors.length ? "Sent with FortiOS errors" : "Sent") : "Not sent", text: [r.message, ...r.errors, "", r.output].join("\n") });
           }}
         />

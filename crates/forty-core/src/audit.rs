@@ -30,6 +30,8 @@ pub enum AuditEvent {
     Rejected,
     Sent,
     Failed,
+    /// A device's TLS certificate or SSH host key was pinned automatically.
+    IdentityPinned,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

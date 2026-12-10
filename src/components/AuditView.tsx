@@ -10,6 +10,7 @@ const LABEL: Record<string, string> = {
   rejected: "Rejected",
   sent: "Sent",
   failed: "Not sent",
+  identity_pinned: "Key/cert trusted",
 };
 
 export function AuditView() {

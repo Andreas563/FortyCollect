@@ -358,3 +358,35 @@ input.stree-filter { margin: 0 0 6px; }
 .dot-file { background: #8c96a5; border-radius: 2px; }
 @keyframes pulse { 50% { opacity: 0.3; } }
 .stree .dot-danger { animation: none; }
+.toast-warn { bottom: 80px; border-left-color: var(--red, #e5352b); }
+/* Revisions */
+.rev-layout { display: grid; grid-template-columns: minmax(360px, 520px) 1fr; gap: 16px; align-items: start; }
+.rev-list { padding: 0; max-height: 75vh; overflow: auto; }
+.rev-list tr.sel { background: rgba(229, 53, 43, 0.08); }
+.rev-diff .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+.rev-diff .toolbar .check { margin: 0; }
+.diff-section { margin-bottom: 12px; }
+.diff-section h3 { margin: 0 0 8px; font-size: 14px; }
+.diff-obj { border-top: 1px solid var(--line); padding: 6px 0; }
+.diff-obj summary { cursor: pointer; }
+.diff-fields td { font-size: 12px; padding: 3px 8px; }
+.diff-old { color: #ff8a80; text-decoration: line-through; text-decoration-color: rgba(255, 138, 128, 0.5); }
+.diff-new { color: #7ee287; }
+.tag-added { color: #7ee287; border-color: #2f6b3a; }
+.tag-removed { color: #ff8a80; border-color: #7a2a25; }
+.tag-changed { color: #ffd166; border-color: #7a6425; }
+.nowrap { white-space: nowrap; }
+.version-badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+/* Clients */
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 10px 0; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.tile.clickable { cursor: pointer; }
+.tile.clickable:hover { border-color: var(--muted); }
+.tile-n { font-size: 22px; font-weight: 600; }
+.tile-warn .tile-n { color: #ffd166; }
+.clients-split { display: grid; grid-template-columns: 220px 1fr; gap: 12px; align-items: start; }
+.group-list { padding: 4px; max-height: 70vh; overflow: auto; }
+.group-item { display: flex; gap: 8px; padding: 5px 8px; border-radius: 4px; cursor: pointer; font-size: 13px; }
+.group-item:hover { background: var(--panel-2); }
+.group-item.sel { background: rgba(229, 53, 43, 0.15); }
+.drawer { position: fixed; top: 60px; right: 0; bottom: 0; width: 360px; background: var(--panel); border-left: 1px solid var(--line); padding: 16px; overflow: auto; z-index: 15; box-shadow: -8px 0 24px rgba(0,0,0,0.3); }

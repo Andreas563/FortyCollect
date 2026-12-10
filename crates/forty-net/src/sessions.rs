@@ -81,14 +81,61 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// Fetch sessions; if the endpoint is missing, retry with a minimal query.
 pub async fn fetch(rest: &RestClient, f: &SessionFilter) -> Result<(Vec<Session>, Option<u64>), NetError> {
+    match fetch_with(rest, f, true).await {
+        Err(NetError::NotFound { .. }) | Err(NetError::Http { status: 400, .. }) => fetch_with(rest, f, false).await,
+        other => other,
+    }
+}
+
+fn split_hostport(s: &str) -> (String, u32) {
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.starts_with('[') => (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(0)),
+        _ => (s.to_string(), 0),
+    }
+}
+
+/// Parse `get system session list` (SSH fallback when the REST endpoint is
+/// not available):
+/// `PROTO EXPIRE SOURCE SOURCE-NAT DESTINATION DESTINATION-NAT`.
+pub fn parse_session_list(text: &str, f: &SessionFilter) -> Vec<Session> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let c: Vec<&str> = l.split_whitespace().collect();
+        if c.len() < 5 || c[0] == "PROTO" || c[1].parse::<u64>().is_err() {
+            continue;
+        }
+        let (src, sport) = split_hostport(c[2]);
+        let (dst, dport) = split_hostport(c[4]);
+        let nat = (c[3] != "-").then(|| split_hostport(c[3]).0);
+        let s = Session { proto: c[0].to_lowercase(), src, sport, dst, dport, expiry_s: c[1].parse().unwrap_or(0), nat_src: nat, ..Default::default() };
+        if f.srcaddr.as_deref().is_some_and(|x| x != s.src) || f.dstaddr.as_deref().is_some_and(|x| x != s.dst) || f.dstport.is_some_and(|p| p != s.dport) {
+            continue;
+        }
+        if f.protocol.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&s.proto)) {
+            continue;
+        }
+        out.push(s);
+        if out.len() as u32 >= f.count.unwrap_or(1000).clamp(20, 5000) {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_with(rest: &RestClient, f: &SessionFilter, full: bool) -> Result<(Vec<Session>, Option<u64>), NetError> {
     let want = f.count.unwrap_or(1000).clamp(20, 5000);
     let mut out = Vec::new();
     let mut total = None;
     let mut start = 0;
     while (out.len() as u32) < want {
         let page = (want - out.len() as u32).min(1000);
-        let mut q = format!("/api/v2/monitor/firewall/session?ip_version=ipv4&start={start}&count={page}&summary=true");
+        let mut q = if full {
+            format!("/api/v2/monitor/firewall/session?ip_version=ipv4&start={start}&count={page}&summary=true")
+        } else {
+            format!("/api/v2/monitor/firewall/session?start={start}&count={page}")
+        };
         if let Some(v) = &f.srcaddr {
             q.push_str(&format!("&srcaddr={}", enc(v)));
         }
@@ -325,5 +372,21 @@ mod tests {
         assert!(is_private("172.20.0.1"));
         assert!(!is_private("172.32.0.1"));
         assert!(!is_private("8.8.8.8"));
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_session_list() {
+        let t = "PROTO   EXPIRE SOURCE           SOURCE-NAT       DESTINATION      DESTINATION-NAT\ntcp     3594   10.1.1.10:52345  1.2.3.4:52345    8.8.8.8:443      -\nudp     170    10.1.1.11:5353   -                224.0.0.251:5353 -\n";
+        let all = parse_session_list(t, &SessionFilter::default());
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].dport, 443);
+        assert_eq!(all[0].nat_src.as_deref(), Some("1.2.3.4"));
+        let f = SessionFilter { dstport: Some(5353), ..Default::default() };
+        assert_eq!(parse_session_list(t, &f).len(), 1);
     }
 }

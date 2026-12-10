@@ -4,7 +4,7 @@
 // encrypted in the vault without sending anything.
 
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { api, Draft, errText, Mode, SendOutcome, StagedWrite } from "./api";
+import { api, Draft, errText, Mode, net, SendOutcome, StagedWrite } from "./api";
 
 interface Ctx {
   drafts: Draft[];
@@ -270,6 +270,10 @@ function PushModal({ drafts, mode, onArm, onClose }: { drafts: Draft[]; mode: Mo
       setStages(next.slice());
     }
     setPhase("done");
+    // Read the configuration back so a new revision is saved.
+    for (const s of next) {
+      if (s.staged && s.result?.sent) net.deviceCollect(s.staged.target.device_id, "After push from FortyCollect").catch(() => undefined);
+    }
   }
 
   async function cancel() {

@@ -19,14 +19,27 @@ export function TrustProvider({ children }: { children: ReactNode }) {
   const [p, setP] = useState<Pending | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const ask = useCallback(
-    (deviceId: string, label: string, issue: TrustIssue) =>
-      new Promise<boolean>((resolve) => {
-        setError(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Certificates and host keys are accepted automatically (also when they
+  // change). Each pin is written to the audit log by the backend, and a
+  // change is shown as a notice.
+  const ask = useCallback(async (deviceId: string, label: string, issue: TrustIssue) => {
+    const fp = issue.status === "trust_required" ? issue.fingerprint : issue.got;
+    try {
+      await net.deviceTrust(deviceId, issue.channel, fp);
+      if (issue.status === "identity_changed") {
+        setNotice(`${label}: the ${issue.channel === "ssh" ? "SSH host key" : "HTTPS certificate"} changed and was accepted automatically (see the audit log).`);
+        setTimeout(() => setNotice(null), 12000);
+      }
+      return true;
+    } catch (e) {
+      return new Promise<boolean>((resolve) => {
+        setError(errText(e));
         setP({ deviceId, label, issue, resolve });
-      }),
-    [],
-  );
+      });
+    }
+  }, []);
 
   const close = (v: boolean) => {
     p?.resolve(v);
@@ -58,6 +71,11 @@ export function TrustProvider({ children }: { children: ReactNode }) {
   return (
     <Ctx.Provider value={ask}>
       {children}
+      {notice && (
+        <div className="toast toast-warn" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
+      )}
       {p && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className={`modal ${p.issue.status === "identity_changed" ? "modal-danger" : ""}`}>

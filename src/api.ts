@@ -111,7 +111,8 @@ export type AuditEvent =
   | "cancelled"
   | "rejected"
   | "sent"
-  | "failed";
+  | "failed"
+  | "identity_pinned";
 
 export interface AuditEntry {
   seq: number;
@@ -526,7 +527,10 @@ export const net = {
   snapshotGet: (id: string) => invoke<SnapshotView>("snapshot_get", { id }),
   snapshotRemove: (id: string) => invoke<void>("snapshot_remove", { id }),
   configImport: () => invoke<string | null>("config_import"),
-  deviceCollect: (deviceId: string) => invoke<CollectOutcome>("device_collect", { deviceId }),
+  deviceCollect: (deviceId: string, note?: string) => invoke<CollectOutcome>("device_collect", { deviceId, note: note ?? null }),
+  revisionsList: (deviceId: string) => invoke<RevisionMeta[]>("revisions_list", { deviceId }),
+  revisionDiff: (deviceId: string, from: string, to: string) => invoke<SectionDiff[]>("revision_diff", { deviceId, from, to }),
+  revisionText: (deviceId: string, id: string) => invoke<string>("revision_text", { deviceId, id }),
   deviceTrust: (deviceId: string, channel: string, fingerprint: string) => invoke<void>("device_trust", { deviceId, channel, fingerprint }),
   deviceUntrust: (deviceId: string, channel: string) => invoke<void>("device_untrust", { deviceId, channel }),
   sessionsFetch: (deviceId: string, filter: SessionFilter) => invoke<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
@@ -563,4 +567,35 @@ export function fmtDuration(s: number | null | undefined): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
+export interface RevisionMeta {
+  id: string;
+  at: string;
+  sha256: string;
+  size: number;
+  version: string | null;
+  source: string;
+  note: string;
+  summary: string[];
+}
+
+export interface FieldChange {
+  field: string;
+  old: string | null;
+  new: string | null;
+}
+
+export interface ObjectChange {
+  kind: "added" | "removed" | "changed";
+  key: string;
+  label: string | null;
+  fields: FieldChange[];
+}
+
+export interface SectionDiff {
+  vdom: string | null;
+  section: string;
+  important: boolean;
+  changes: ObjectChange[];
 }

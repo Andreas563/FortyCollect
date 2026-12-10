@@ -317,6 +317,7 @@ const SAFE_PREFIXES: &[&str] = &[
     "execute switch-controller get-conn-status",
     "execute switch-controller get-physical-conn",
     "execute log display",
+    "execute dhcp lease-list",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

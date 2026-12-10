@@ -7,6 +7,7 @@
 //!   requests: it can only stage, confirm (echoing the digest of the text it
 //!   showed) or cancel. All of it is written to the encrypted audit log.
 
+mod net;
 mod os_keystore;
 
 use std::path::PathBuf;
@@ -22,20 +23,20 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
-struct Core {
+pub(crate) struct Core {
     vault: Vault,
     guard: Guard,
     audit: AuditLog,
 }
 
-struct AppState {
+pub(crate) struct AppState {
     core: Mutex<Option<Core>>,
     startup_error: Option<String>,
 }
 
-type CmdResult<T> = Result<T, String>;
+pub(crate) type CmdResult<T> = Result<T, String>;
 
-fn with_core<T>(state: &State<AppState>, f: impl FnOnce(&mut Core) -> forty_core::Result<T>) -> CmdResult<T> {
+pub(crate) fn with_core<T>(state: &State<AppState>, f: impl FnOnce(&mut Core) -> forty_core::Result<T>) -> CmdResult<T> {
     let mut guard = state.core.lock().map_err(|_| "internal lock poisoned".to_string())?;
     match guard.as_mut() {
         Some(core) => f(core).map_err(|e| e.to_string()),
@@ -262,50 +263,15 @@ fn write_cancel(state: State<AppState>, id: Uuid) -> CmdResult<()> {
 }
 
 #[derive(Serialize)]
-struct SendOutcome {
-    sent: bool,
-    message: String,
+pub(crate) struct SendOutcome {
+    pub sent: bool,
+    pub message: String,
+    pub output: String,
 }
 
 #[tauri::command]
-fn write_confirm(state: State<AppState>, id: Uuid, digest: String) -> CmdResult<SendOutcome> {
-    with_core(&state, |c| {
-        let s = match c.guard.confirm(id, &digest) {
-            Ok(s) => s,
-            Err(e) => {
-                c.audit.append(NewEntry {
-                    event: Some(AuditEvent::Rejected),
-                    staged_id: Some(id),
-                    digest: Some(digest.clone()),
-                    detail: e.to_string(),
-                    ..Default::default()
-                })?;
-                return Err(e);
-            }
-        };
-        c.audit.append(NewEntry {
-            event: Some(AuditEvent::Confirmed),
-            device_id: Some(s.target.device_id),
-            device_label: Some(s.target.label.clone()),
-            staged_id: Some(s.id),
-            rendered: Some(s.rendered.clone()),
-            digest: Some(s.digest.clone()),
-            detail: "confirmed by user in pop-up".into(),
-        })?;
-        // The REST and SSH connectors arrive in step 2. Until then nothing is
-        // sent, and the log says so.
-        let message = "Not sent: device connectors are not part of this build yet.".to_string();
-        c.audit.append(NewEntry {
-            event: Some(AuditEvent::Failed),
-            device_id: Some(s.target.device_id),
-            device_label: Some(s.target.label),
-            staged_id: Some(s.id),
-            rendered: None,
-            digest: Some(s.digest),
-            detail: message.clone(),
-        })?;
-        Ok(SendOutcome { sent: false, message })
-    })
+async fn write_confirm(state: State<'_, AppState>, id: Uuid, digest: String) -> CmdResult<SendOutcome> {
+    net::confirm_and_send(&state, id, digest).await
 }
 
 #[tauri::command]
@@ -326,6 +292,7 @@ pub fn run() {
                 Err(e) => (None, Some(format!("Could not open the encrypted vault: {e}"))),
             };
             app.manage(AppState { core: Mutex::new(core), startup_error: err });
+            app.manage(net::Snapshots::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -351,6 +318,15 @@ pub fn run() {
             write_cancel,
             write_confirm,
             audit_read,
+            net::snapshot_list,
+            net::snapshot_get,
+            net::snapshot_remove,
+            net::config_import,
+            net::device_collect,
+            net::device_trust,
+            net::device_untrust,
+            net::sessions_fetch,
+            net::cli_read,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FortyCollect");

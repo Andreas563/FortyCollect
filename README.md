@@ -8,14 +8,16 @@ A desktop app for network engineers who look after FortiGates (FortiOS 7.4 and l
 
 Runs locally on Windows and macOS. Built with [Tauri 2](https://v2.tauri.app) (Rust backend, React + TypeScript UI).
 
-## Status
+## Features
 
-| Step | Scope | State |
-|---|---|---|
-| 1 | Secure foundation: encrypted vault, read-only guard, confirmation pop-up, audit log, installers | **this branch** |
-| 2 | REST API + SSH connectors, config parser, overview dashboard | planned |
-| 3 | Switch topology, AP performance view, FortiGate-style session view | planned |
-| 4 | Troubleshooting helpers, best-practice cleanup, guided fixes | planned |
+* **Fleet view** for many customers and sites (tested layout for 100+ FortiGates): collect all with one click, six devices at a time.
+* **Offline config analysis**: open a FortiGate backup or `show` output and get the same overview and findings without connecting.
+* **Overview**: system, HA, routing, SD-WAN, VPN, firewall objects, interfaces, and live CPU, memory and sessions.
+* **Switch topology**: FortiGate → FortiSwitch tree from live FortiLink/ISL data, per-port view (link, PoE, VLANs, peers) and suggestions (single uplinks, PoE budget, firmware drift, offline switches).
+* **Wi-Fi AP fan**: every FortiAP as a blade grouped by location, length = clients, colour = health (channel load, noise, clients, offline), with co-channel and 2.4 GHz suggestions.
+* **Sessions**: FortiGate-style session table with filters, top talkers and suggestions (port scans, SMB/RDP to or from the internet, public DNS bypass, traffic on any/any policies).
+* **Best practice & cleanup**: admin exposure, trusted hosts, 2FA, any/any and shadowed policies, logging, unused objects, HA, wireless, IPsec crypto, live health. Each fix comes with the exact CLI.
+* **Troubleshoot**: read-only quick commands, ping/traceroute, playbooks and a debug-flow builder.
 
 ## Security model
 
@@ -26,7 +28,9 @@ Runs locally on Windows and macOS. Built with [Tauri 2](https://v2.tauri.app) (R
 * **Audit log.** Every write-mode change and every staged, confirmed, cancelled or rejected write is appended to `audit.fcl`: encrypted and hash-chained, so removed or edited entries are detected.
 * **Locked-down web view.** Strict CSP, frozen prototypes, and only Tauri's core permissions. The web view has no shell, file system or HTTP access; all device and file I/O happens in Rust.
 * **Backups.** Export an encrypted backup for this PC, or for another PC by pasting its public key (also hybrid post-quantum).
-* **Device identity pinning** (step 2): the FortiGate HTTPS certificate and SSH host key are pinned on first connect.
+* **Device identity pinning**: the FortiGate HTTPS certificate and SSH host key are shown for approval on first connect and pinned. A changed identity blocks the connection with a warning.
+* **Post-quantum TLS where available**: HTTPS uses rustls with aws-lc-rs, which offers the hybrid X25519MLKEM768 key exchange first. FortiOS uses it if the firmware supports it, otherwise a classical group.
+* **Live data stays in memory**: collected snapshots are never written to disk.
 
 Data folder: `%APPDATA%\dk.fortycollect.app\` on Windows, `~/Library/Application Support/dk.fortycollect.app/` on macOS.
 
@@ -43,7 +47,7 @@ npm run tauri build        # build installers for your OS
 
 ## Installers
 
-The **Build installers** GitHub Actions workflow produces a Windows MSI and NSIS setup and a universal macOS DMG. Run it from the Actions tab, or push a `v*` tag to also create a draft release.
+The **Build installers** GitHub Actions workflow produces four zip files: Windows installer (NSIS setup + MSI), Windows portable (`FortyCollect.exe`), macOS installer (universal DMG) and macOS portable (`FortyCollect.app`). Run it from the Actions tab, or push a `v*` tag to also create a draft release.
 
 The installers are not code-signed yet, so Windows SmartScreen and macOS Gatekeeper will warn on first launch. Signing can be added to the workflow once certificates are available.
 

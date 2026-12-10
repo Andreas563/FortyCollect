@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   core:
-    name: Core tests (${{ matrix.os }})
+    name: Core and network tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,8 +33,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p forty-core
-      - run: cargo clippy -p forty-core --all-targets -- -D warnings
+      - run: cargo test -p forty-core -p forty-net
+      - run: cargo clippy -p forty-core -p forty-net --all-targets -- -D warnings
 
   frontend:
     name: Frontend type-check and build

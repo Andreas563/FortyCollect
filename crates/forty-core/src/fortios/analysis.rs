@@ -1,0 +1,963 @@
+//! Best-practice, security and cleanup checks.
+//!
+//! Each finding explains what was found, why it matters and, where a safe and
+//! mechanical fix exists, the exact CLI to apply it. Fixes are never applied
+//! here: the UI stages them through the read-only guard, so they appear in the
+//! confirmation pop-up like any other write.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::config::{ConfigDoc, Item, Section};
+use super::model::{Policy, Snapshot};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub severity: Severity,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub evidence: Vec<String>,
+    /// CLI lines that fix the issue, if a safe mechanical fix exists.
+    pub fix: Option<Vec<String>>,
+    /// Extra caution shown next to the fix.
+    pub fix_warning: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub score: u32,
+    pub counts: HashMap<Severity, usize>,
+    pub findings: Vec<Finding>,
+}
+
+struct Ctx<'a> {
+    out: Vec<Finding>,
+    snap: &'a Snapshot,
+}
+
+impl Ctx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        id: &str,
+        sev: Severity,
+        cat: &str,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        evidence: Vec<String>,
+        fix: Option<Vec<String>>,
+        fix_warning: Option<&str>,
+    ) {
+        self.out.push(Finding {
+            id: id.into(),
+            severity: sev,
+            category: cat.into(),
+            title: title.into(),
+            detail: detail.into(),
+            evidence,
+            fix,
+            fix_warning: fix_warning.map(str::to_string),
+        });
+    }
+}
+
+fn q(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Interfaces that face the internet: role wan, SD-WAN members, or named wan*.
+fn wan_interfaces(s: &Snapshot) -> HashSet<String> {
+    let mut w: HashSet<String> = s
+        .interfaces
+        .iter()
+        .filter(|i| i.role == "wan" || i.name.starts_with("wan"))
+        .map(|i| i.name.clone())
+        .collect();
+    if let Some(sd) = &s.sdwan {
+        w.extend(sd.members.iter().cloned());
+    }
+    w
+}
+
+fn is_all(v: &[String]) -> bool {
+    v.iter().any(|x| x == "all" || x == "ALL" || x == "any")
+}
+
+pub fn analyze(doc: Option<&ConfigDoc>, snap: &Snapshot) -> Report {
+    let mut c = Ctx { out: Vec::new(), snap };
+    admin_checks(&mut c, doc);
+    policy_checks(&mut c);
+    if let Some(d) = doc {
+        unused_objects(&mut c, d);
+        system_checks(&mut c, d);
+    }
+    ha_checks(&mut c);
+    wireless_checks(&mut c);
+    vpn_checks(&mut c);
+    live_checks(&mut c);
+
+    let mut findings = c.out;
+    findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.category.cmp(&b.category)));
+    let mut counts = HashMap::new();
+    for f in &findings {
+        *counts.entry(f.severity).or_insert(0) += 1;
+    }
+    // Diminishing penalty so a big config with many small issues still gets
+    // a meaningful score: 100 / (1 + weighted / 50).
+    let weighted: f64 = findings
+        .iter()
+        .map(|f| match f.severity {
+            Severity::Critical => 15.0,
+            Severity::High => 5.0,
+            Severity::Medium => 2.0,
+            Severity::Low => 0.5,
+            Severity::Info => 0.0,
+        })
+        .sum();
+    let score = (100.0 / (1.0 + weighted / 50.0)).round() as u32;
+    Report { score, counts, findings }
+}
+
+// ----- Administrative access ------------------------------------------------
+
+fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
+    let s = c.snap;
+    let wan = wan_interfaces(s);
+
+    for i in &s.interfaces {
+        let aa: Vec<&str> = i.allowaccess.iter().map(String::as_str).collect();
+        let insecure: Vec<&str> = aa.iter().copied().filter(|a| matches!(*a, "http" | "telnet")).collect();
+        let on_wan = wan.contains(&i.name);
+        let mgmt_on_wan: Vec<&str> = if on_wan {
+            aa.iter().copied().filter(|a| matches!(*a, "http" | "https" | "ssh" | "telnet" | "snmp")).collect()
+        } else {
+            vec![]
+        };
+
+        if !mgmt_on_wan.is_empty() {
+            let keep: Vec<&str> = aa.iter().copied().filter(|a| !mgmt_on_wan.contains(a)).collect();
+            c.add(
+                &format!("admin-wan-{}", i.name),
+                if mgmt_on_wan.iter().any(|a| matches!(*a, "http" | "telnet")) { Severity::Critical } else { Severity::High },
+                "Admin access",
+                format!("Management allowed on internet-facing interface {}", i.name),
+                "Admin services on a WAN interface are exposed to the whole internet and are a common target for exploits and brute force. Manage through a VPN, a dedicated management interface, or restrict with trusted hosts and a local-in policy.",
+                vec![format!("{} ({}) allowaccess: {}", i.name, i.ip.as_deref().unwrap_or("no IP"), aa.join(" "))],
+                Some(set_allowaccess(&i.name, &keep)),
+                Some("Make sure you can still reach the FortiGate another way (VPN or internal interface) before removing management from WAN."),
+            );
+        } else if !insecure.is_empty() {
+            let keep: Vec<&str> = aa.iter().copied().filter(|a| !insecure.contains(a)).collect();
+            c.add(
+                &format!("admin-cleartext-{}", i.name),
+                Severity::Medium,
+                "Admin access",
+                format!("Unencrypted management ({}) on {}", insecure.join(", "), i.name),
+                "HTTP and Telnet send admin credentials in clear text. Use HTTPS and SSH only.",
+                vec![format!("{} allowaccess: {}", i.name, aa.join(" "))],
+                Some(set_allowaccess(&i.name, &keep)),
+                None,
+            );
+        }
+    }
+
+    if s.system.admin_timeout_min > 15 {
+        c.add(
+            "admin-timeout",
+            Severity::Low,
+            "Admin access",
+            format!("Admin idle timeout is {} minutes", s.system.admin_timeout_min),
+            "Long idle timeouts leave unattended admin sessions open. 10 to 15 minutes is a common baseline.",
+            vec![format!("system global admintimeout {}", s.system.admin_timeout_min)],
+            Some(vec!["config system global".into(), "    set admintimeout 15".into(), "end".into()]),
+            None,
+        );
+    }
+
+    for a in &s.admins {
+        if a.api {
+            if a.trusted_hosts.is_empty() {
+                c.add(
+                    &format!("api-trusthost-{}", a.name),
+                    Severity::High,
+                    "Admin access",
+                    format!("REST API user {} has no trusted hosts", a.name),
+                    "An API token works from any source address unless trusted hosts are set. Limit it to the management stations that use it.",
+                    vec![format!("system api-user {} profile {}", a.name, a.profile)],
+                    None,
+                    None,
+                );
+            }
+            continue;
+        }
+        if a.remote {
+            continue;
+        }
+        if a.trusted_hosts.is_empty() && a.profile == "super_admin" {
+            c.add(
+                &format!("admin-trusthost-{}", a.name),
+                Severity::High,
+                "Admin access",
+                format!("Super-admin {} can log in from any address", a.name),
+                "Set trusted hosts on administrator accounts so a stolen password can't be used from anywhere.",
+                vec![format!("system admin {} accprofile {}", a.name, a.profile)],
+                None,
+                None,
+            );
+        }
+        if !a.two_factor {
+            c.add(
+                &format!("admin-2fa-{}", a.name),
+                Severity::Medium,
+                "Admin access",
+                format!("Local admin {} has no two-factor authentication", a.name),
+                "Enable FortiToken or email/SMS two-factor authentication, or move admins to remote authentication with MFA.",
+                vec![format!("system admin {}", a.name)],
+                None,
+                None,
+            );
+        }
+        if a.name == "admin" {
+            c.add(
+                "admin-default-name",
+                Severity::Low,
+                "Admin access",
+                "The default account name \"admin\" is in use",
+                "Automated attacks try \"admin\" first. Create named accounts and remove or rename the default one.",
+                vec![],
+                None,
+                None,
+            );
+        }
+    }
+
+    if let Some(g) = doc.and_then(|d| d.first("system global")) {
+        if g.is("strong-crypto", "disable") {
+            c.add(
+                "strong-crypto",
+                Severity::High,
+                "System",
+                "Strong crypto is disabled",
+                "Weak ciphers are allowed for HTTPS and SSH management and for other services.",
+                vec!["system global strong-crypto disable".into()],
+                Some(vec!["config system global".into(), "    set strong-crypto enable".into(), "end".into()]),
+                None,
+            );
+        }
+        if let Some(v) = g.values("admin-https-ssl-versions") {
+            if v.iter().any(|x| x == "tlsv1-0" || x == "tlsv1-1") {
+                c.add(
+                    "admin-tls-old",
+                    Severity::Medium,
+                    "System",
+                    "Admin GUI allows TLS 1.0/1.1",
+                    "Use TLS 1.2 and 1.3 only.",
+                    vec![format!("admin-https-ssl-versions {}", v.join(" "))],
+                    Some(vec!["config system global".into(), "    set admin-https-ssl-versions tlsv1-2 tlsv1-3".into(), "end".into()]),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+fn set_allowaccess(intf: &str, keep: &[&str]) -> Vec<String> {
+    let mut v = vec!["config system interface".to_string(), format!("    edit {}", q(intf))];
+    if keep.is_empty() {
+        v.push("        unset allowaccess".into());
+    } else {
+        v.push(format!("        set allowaccess {}", keep.join(" ")));
+    }
+    v.push("    next".into());
+    v.push("end".into());
+    v
+}
+
+// ----- Firewall policies ----------------------------------------------------
+
+fn policy_checks(c: &mut Ctx) {
+    let s = c.snap;
+    let wan = wan_interfaces(s);
+    let wanish = |v: &[String]| v.iter().any(|i| wan.contains(i) || i == "virtual-wan-link" || i.to_lowercase().contains("wan"));
+
+    let disabled: Vec<&Policy> = s.policies.iter().filter(|p| !p.enabled).collect();
+    if !disabled.is_empty() {
+        let mut fix = vec!["config firewall policy".to_string()];
+        for p in &disabled {
+            fix.push(format!("    delete {}", p.id));
+        }
+        fix.push("end".into());
+        c.add(
+            "policy-disabled",
+            Severity::Info,
+            "Cleanup",
+            format!("{} disabled firewall polic{}", disabled.len(), if disabled.len() == 1 { "y" } else { "ies" }),
+            "Disabled policies add clutter and can be re-enabled by mistake. Delete them if they are no longer needed.",
+            disabled.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
+            Some(fix),
+            Some("Check with the customer before deleting; some disabled policies are kept on purpose."),
+        );
+    }
+
+    for p in s.policies.iter().filter(|p| p.enabled && p.action == "accept") {
+        let label = format!("#{} {}", p.id, if p.name.is_empty() { "(no name)" } else { &p.name });
+        if is_all(&p.srcaddr) && is_all(&p.dstaddr) && is_all(&p.service) && !p.internet_service {
+            c.add(
+                &format!("policy-anyany-{}", p.id),
+                if p.users.is_empty() { Severity::High } else { Severity::Medium },
+                "Firewall policy",
+                format!("Policy {label} allows all sources, destinations and services"),
+                "Any/any/ALL accept rules defeat segmentation. Narrow the addresses and services to what is actually needed. Use the session view and policy hit counts to see real traffic.",
+                vec![format!("{} → {} : {} → {} [{}]", p.srcintf.join(","), p.dstintf.join(","), p.srcaddr.join(","), p.dstaddr.join(","), p.service.join(","))],
+                None,
+                None,
+            );
+        }
+        if p.logtraffic == "disable" {
+            c.add(
+                &format!("policy-nolog-{}", p.id),
+                Severity::Medium,
+                "Logging",
+                format!("Policy {label} does not log traffic"),
+                "Without traffic logs you can't troubleshoot or investigate incidents on this rule.",
+                vec!["logtraffic disable".to_string()],
+                Some(vec![
+                    "config firewall policy".into(),
+                    format!("    edit {}", p.id),
+                    "        set logtraffic all".into(),
+                    "    next".into(),
+                    "end".into(),
+                ]),
+                None,
+            );
+        }
+        if wanish(&p.dstintf) && !p.utm && !wanish(&p.srcintf) {
+            c.add(
+                &format!("policy-noutm-{}", p.id),
+                Severity::Low,
+                "Firewall policy",
+                format!("Internet policy {label} has no security profiles"),
+                "Outbound internet access without AV, web filter, DNS filter or IPS leaves users unprotected.",
+                vec![format!("{} → {}", p.srcintf.join(","), p.dstintf.join(","))],
+                None,
+                None,
+            );
+        }
+    }
+
+    // Shadowed policies: a later rule that can never match because an earlier
+    // enabled rule in the same VDOM covers all of its traffic.
+    let enabled: Vec<&Policy> = s.policies.iter().filter(|p| p.enabled).collect();
+    for (i, later) in enabled.iter().enumerate() {
+        for earlier in &enabled[..i] {
+            if earlier.vdom != later.vdom || !earlier.users.is_empty() || earlier.internet_service || earlier.schedule != "always" {
+                continue;
+            }
+            let covers = |a: &[String], b: &[String]| is_all(a) || b.iter().all(|x| a.contains(x));
+            if covers(&earlier.srcintf, &later.srcintf)
+                && covers(&earlier.dstintf, &later.dstintf)
+                && covers(&earlier.srcaddr, &later.srcaddr)
+                && covers(&earlier.dstaddr, &later.dstaddr)
+                && covers(&earlier.service, &later.service)
+            {
+                c.add(
+                    &format!("policy-shadow-{}", later.id),
+                    Severity::Medium,
+                    "Firewall policy",
+                    format!("Policy #{} is shadowed by #{}", later.id, earlier.id),
+                    format!(
+                        "Policy #{} ({}) sits above #{} ({}) and matches all of its traffic, so #{} never matches. Move it up, merge the two, or delete it.",
+                        earlier.id, earlier.name, later.id, later.name, later.id
+                    ),
+                    vec![
+                        format!("#{} {} {} → {}", earlier.id, earlier.action, earlier.srcaddr.join(","), earlier.dstaddr.join(",")),
+                        format!("#{} {} {} → {}", later.id, later.action, later.srcaddr.join(","), later.dstaddr.join(",")),
+                    ],
+                    None,
+                    None,
+                );
+                break;
+            }
+        }
+    }
+
+    if let Some(_live) = &s.live {
+        let unused: Vec<&Policy> = s.policies.iter().filter(|p| p.enabled && p.hit_count == Some(0)).collect();
+        if !unused.is_empty() {
+            c.add(
+                "policy-zero-hits",
+                Severity::Low,
+                "Cleanup",
+                format!("{} enabled polic{} with zero hits", unused.len(), if unused.len() == 1 { "y has" } else { "ies have" }),
+                "Hit counters reset at reboot, so check the uptime first. Policies that never match are candidates for removal.",
+                unused.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
+                None,
+                None,
+            );
+        }
+    }
+}
+
+// ----- Unused objects ---------------------------------------------------------
+
+const BUILTIN: &[&str] = &[
+    "all", "none", "FABRIC_DEVICE", "FIREWALL_AUTH_PORTAL_ADDRESS", "SSLVPN_TUNNEL_ADDR1", "login.microsoftonline.com",
+    "login.microsoft.com", "login.windows.net", "gmail.com", "wildcard.google.com", "wildcard.dropbox.com",
+    "FCTEMS_ALL_FORTICLOUD_SERVERS", "G Suite", "Microsoft Office 365", "EMS_ALL_UNKNOWN_CLIENTS", "EMS_ALL_UNMANAGEABLE_CLIENTS",
+    "ALL", "ALL_TCP", "ALL_UDP", "ALL_ICMP", "ALL_ICMP6", "GRE", "AH", "ESP", "AOL", "BGP", "DHCP", "DNS", "FINGER", "FTP", "FTP_GET",
+    "FTP_PUT", "GOPHER", "H323", "HTTP", "HTTPS", "IKE", "IMAP", "IMAPS", "Internet-Locator-Service", "IRC", "L2TP", "LDAP", "NetMeeting",
+    "NFS", "NNTP", "NTP", "OSPF", "PC-Anywhere", "PING", "TIMESTAMP", "INFO_REQUEST", "INFO_ADDRESS", "ONC-RPC", "DCE-RPC", "POP3", "POP3S",
+    "PPTP", "QUAKE", "RAUDIO", "REXEC", "RIP", "RLOGIN", "RSH", "SCCP", "SIP", "SIP-MSNmessenger", "SAMBA", "SMTP", "SMTPS", "SNMP", "SSH",
+    "SYSLOG", "TALK", "TELNET", "TFTP", "MGCP", "UUCP", "VDOLIVE", "WAIS", "WINFRAME", "X-WINDOWS", "PING6", "MS-SQL", "MYSQL", "RDP",
+    "VNC", "DHCP6", "SQUID", "SOCKS", "WINS", "KERBEROS", "LDAP_UDP", "SMB", "NONE", "webproxy", "Email Access", "Web Access",
+    "Windows AD", "Exchange Server", "always", "default", "Microsoft-Teams", "SSLVPN_TUNNEL_IPv6_ADDR1",
+];
+
+fn collect_refs(sec: &Section, refs: &mut HashMap<String, usize>) {
+    for i in &sec.items {
+        match i {
+            Item::Set { values, .. } => {
+                for v in values {
+                    *refs.entry(v.clone()).or_insert(0) += 1;
+                }
+            }
+            Item::Config { body, .. } | Item::Edit { body, .. } => collect_refs(body, refs),
+            Item::Unset { .. } => {}
+        }
+    }
+}
+
+fn unused_objects(c: &mut Ctx, doc: &ConfigDoc) {
+    let mut refs = HashMap::new();
+    collect_refs(&doc.root, &mut refs);
+    let builtin: HashSet<&str> = BUILTIN.iter().copied().collect();
+
+    // Groups first so a single fix can delete a group and then its members.
+    let tables = [
+        ("firewall addrgrp", "address groups"),
+        ("firewall address", "addresses"),
+        ("firewall service group", "service groups"),
+        ("firewall service custom", "custom services"),
+        ("firewall vipgrp", "VIP groups"),
+        ("firewall vip", "virtual IPs"),
+        ("firewall ippool", "IP pools"),
+        ("firewall schedule recurring", "recurring schedules"),
+        ("firewall schedule onetime", "one-time schedules"),
+    ];
+    for (path, label) in tables {
+        for loc in doc.find(path) {
+            let unused: Vec<&str> = loc
+                .section
+                .rows()
+                .map(|r| r.key)
+                .filter(|k| !builtin.contains(k) && refs.get(*k).copied().unwrap_or(0) == 0)
+                // Built-in Microsoft/Google FQDN objects and EMS tags.
+                .filter(|k| !k.starts_with("EMS") && !k.starts_with("FCTEMS"))
+                .collect();
+            if unused.is_empty() {
+                continue;
+            }
+            let mut fix = Vec::new();
+            if let Some(v) = loc.vdom {
+                fix.push("config vdom".to_string());
+                fix.push(format!("edit {}", q(v)));
+            }
+            fix.push(format!("config {path}"));
+            for k in &unused {
+                fix.push(format!("    delete {}", q(k)));
+            }
+            fix.push("end".into());
+            if loc.vdom.is_some() {
+                fix.push("end".into());
+            }
+            c.add(
+                &format!("unused-{}-{}", path.replace(' ', "-"), loc.vdom.unwrap_or("global")),
+                Severity::Info,
+                "Cleanup",
+                format!("{} unused {}{}", unused.len(), label, loc.vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
+                "These objects are not referenced anywhere in the configuration. Removing them makes the config easier to read and audit.",
+                unused.iter().map(|s| s.to_string()).collect(),
+                Some(fix),
+                Some("Objects used only by FortiManager or external automation may look unused here."),
+            );
+        }
+    }
+}
+
+// ----- System ---------------------------------------------------------------------
+
+fn system_checks(c: &mut Ctx, doc: &ConfigDoc) {
+    let has = |path: &str| doc.first(path).is_some_and(|s| s.is("status", "enable"));
+    let remote_log = has("log fortianalyzer setting")
+        || has("log fortianalyzer2 setting")
+        || has("log syslogd setting")
+        || has("log syslogd2 setting")
+        || has("log fortiguard setting")
+        || doc.first("log fortianalyzer-cloud setting").is_some_and(|s| s.is("status", "enable"));
+    if !remote_log {
+        c.add(
+            "log-remote",
+            Severity::Medium,
+            "Logging",
+            "No remote log destination is enabled",
+            "Logs stored only on the FortiGate are lost on failure and are easy to tamper with. Send logs to FortiAnalyzer, FortiAnalyzer Cloud or syslog.",
+            vec![],
+            None,
+            None,
+        );
+    }
+    if doc.first("system ntp").is_some_and(|n| n.is("ntpsync", "disable")) {
+        c.add(
+            "ntp",
+            Severity::Medium,
+            "System",
+            "NTP time sync is disabled",
+            "Wrong time breaks log correlation, certificates and FortiToken.",
+            vec![],
+            Some(vec!["config system ntp".into(), "    set ntpsync enable".into(), "end".into()]),
+            None,
+        );
+    }
+    if !doc.first("system password-policy").is_some_and(|p| p.is("status", "enable")) {
+        c.add(
+            "password-policy",
+            Severity::Low,
+            "Admin access",
+            "No admin password policy",
+            "Enforce minimum length and complexity for local admin passwords.",
+            vec![],
+            Some(vec![
+                "config system password-policy".into(),
+                "    set status enable".into(),
+                "    set minimum-length 12".into(),
+                "    set min-lower-case-letter 1".into(),
+                "    set min-upper-case-letter 1".into(),
+                "    set min-number 1".into(),
+                "end".into(),
+            ]),
+            None,
+        );
+    }
+    for (_, r) in doc.rows("system snmp community") {
+        let open = r.sub("hosts").is_none_or(|h| {
+            h.row_count() == 0 || h.rows().any(|x| x.values("ip").first().map(String::as_str) == Some("0.0.0.0"))
+        });
+        if r.is("status", "disable") {
+            continue;
+        }
+        if open {
+            c.add(
+                &format!("snmp-open-{}", r.key),
+                Severity::Medium,
+                "System",
+                format!("SNMP community {} accepts any host", r.get_or("name", r.key)),
+                "SNMP v1/v2c communities are clear text. Restrict them to your monitoring servers or move to SNMPv3.",
+                vec![],
+                None,
+                None,
+            );
+        }
+    }
+}
+
+// ----- HA ------------------------------------------------------------------------
+
+fn ha_checks(c: &mut Ctx) {
+    let Some(h) = &c.snap.ha else { return };
+    let ev = vec![format!("mode {} group {}", h.mode, h.group_name.as_deref().unwrap_or("?"))];
+    if h.hbdev.len() < 2 {
+        c.add(
+            "ha-hbdev",
+            Severity::Medium,
+            "High availability",
+            "Only one HA heartbeat interface",
+            "If the single heartbeat link fails, both units become primary (split brain). Use two heartbeat interfaces, ideally on separate NICs.",
+            vec![format!("hbdev {}", h.hbdev.iter().map(|(i, p)| format!("{i} {p}")).collect::<Vec<_>>().join(" "))],
+            None,
+            None,
+        );
+    }
+    if h.monitor.is_empty() {
+        c.add(
+            "ha-monitor",
+            Severity::Medium,
+            "High availability",
+            "HA does not monitor any interfaces",
+            "Without interface monitoring the cluster will not fail over when a WAN or LAN link on the primary goes down.",
+            ev.clone(),
+            None,
+            None,
+        );
+    }
+    if h.override_enabled {
+        c.add(
+            "ha-override",
+            Severity::Low,
+            "High availability",
+            "HA override is enabled",
+            "With override, the higher-priority unit takes the primary role back after recovery, which causes an extra failover. Fortinet recommends keeping it disabled unless you need a fixed primary.",
+            ev.clone(),
+            None,
+            None,
+        );
+    }
+    if !h.session_pickup {
+        c.add(
+            "ha-session-pickup",
+            Severity::Low,
+            "High availability",
+            "HA session pickup is disabled",
+            "Existing sessions drop on failover. Enable session-pickup for seamless failover of TCP sessions.",
+            ev,
+            Some(vec!["config system ha".into(), "    set session-pickup enable".into(), "end".into()]),
+            None,
+        );
+    }
+}
+
+// ----- Wireless --------------------------------------------------------------------
+
+fn wireless_checks(c: &mut Ctx) {
+    let s = c.snap;
+    for v in &s.ssids {
+        match v.security.as_str() {
+            "open" => c.add(
+                &format!("ssid-open-{}", v.name),
+                Severity::High,
+                "Wireless",
+                format!("SSID {} is open", v.ssid),
+                "Open SSIDs have no encryption. Use OWE (Enhanced Open) for guest networks or WPA2/WPA3.",
+                vec![],
+                None,
+                None,
+            ),
+            "wpa2-only-personal" | "wpa-personal" | "wpa2-personal" if !v.radius_mac_auth => c.add(
+                &format!("ssid-wpa2-{}", v.name),
+                Severity::Low,
+                "Wireless",
+                format!("SSID {} uses WPA2-Personal", v.ssid),
+                "Consider WPA3-SAE (or the WPA2/WPA3 transition mode) to protect the passphrase against offline cracking.",
+                vec![format!("security {}", v.security)],
+                None,
+                None,
+            ),
+            _ => {}
+        }
+        if v.security.starts_with("wpa3") && v.pmf == "disable" {
+            c.add(
+                &format!("ssid-pmf-{}", v.name),
+                Severity::Medium,
+                "Wireless",
+                format!("SSID {} uses WPA3 without PMF", v.ssid),
+                "WPA3 requires protected management frames.",
+                vec![],
+                None,
+                None,
+            );
+        }
+    }
+    for p in &s.ap_profiles {
+        let used = s.aps.iter().filter(|a| a.profile.as_deref() == Some(&p.name)).count();
+        if used == 0 {
+            continue;
+        }
+        for r in &p.radios {
+            if r.mode != "ap" {
+                continue;
+            }
+            let is_24 = r.band.contains("2G") || r.band.contains("802.11g");
+            if is_24 && r.width.as_deref().is_some_and(|w| w != "20MHz") {
+                c.add(
+                    &format!("radio-24-width-{}-{}", p.name, r.id),
+                    Severity::Medium,
+                    "Wireless",
+                    format!("2.4 GHz radio in profile {} uses {}", p.name, r.width.as_deref().unwrap_or("")),
+                    "2.4 GHz has only three non-overlapping 20 MHz channels. Wider channels cause co-channel interference.",
+                    vec![format!("{} APs use this profile", used)],
+                    None,
+                    None,
+                );
+            }
+            if !r.darrp && r.channels.is_empty() {
+                c.add(
+                    &format!("radio-darrp-{}-{}", p.name, r.id),
+                    Severity::Low,
+                    "Wireless",
+                    format!("Radio {} in profile {} has neither DARRP nor fixed channels", r.id, p.name),
+                    "Enable DARRP so the controller can pick channels automatically.",
+                    vec![format!("{} APs use this profile", used)],
+                    None,
+                    None,
+                );
+            }
+            if r.band.contains("5G") && r.width.as_deref() == Some("160MHz") && used > 10 {
+                c.add(
+                    &format!("radio-5-width-{}-{}", p.name, r.id),
+                    Severity::Low,
+                    "Wireless",
+                    format!("5 GHz radio in profile {} uses 160 MHz with {} APs", p.name, used),
+                    "In dense deployments 160 MHz channels overlap. 40 MHz (or 80 MHz) usually gives better total capacity.",
+                    vec![],
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+// ----- VPN ----------------------------------------------------------------------------
+
+fn vpn_checks(c: &mut Ctx) {
+    for v in &c.snap.vpns {
+        let weak: Vec<&String> = v
+            .proposals
+            .iter()
+            .filter(|p| p.contains("des-") && !p.contains("3des") || p.starts_with("des") || p.contains("3des") || p.ends_with("md5") || p.ends_with("sha1"))
+            .collect();
+        if !weak.is_empty() {
+            c.add(
+                &format!("vpn-weak-{}", v.name),
+                Severity::Medium,
+                "VPN",
+                format!("IPsec tunnel {} allows weak proposals", v.name),
+                "DES/3DES, MD5 and SHA-1 are deprecated. Use AES-GCM or AES with SHA-256 or better, on both ends.",
+                weak.iter().map(|w| w.to_string()).collect(),
+                None,
+                None,
+            );
+        }
+        let weak_dh: Vec<&String> = v.dhgrp.iter().filter(|g| matches!(g.as_str(), "1" | "2" | "5")).collect();
+        if !weak_dh.is_empty() {
+            c.add(
+                &format!("vpn-dh-{}", v.name),
+                Severity::Medium,
+                "VPN",
+                format!("IPsec tunnel {} allows weak DH groups ({})", v.name, weak_dh.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                "Use DH group 14 or higher (19, 20, 21 recommended).",
+                vec![],
+                None,
+                None,
+            );
+        }
+        if v.ike_version == 1 {
+            c.add(
+                &format!("vpn-ikev1-{}", v.name),
+                Severity::Low,
+                "VPN",
+                format!("IPsec tunnel {} uses IKEv1", v.name),
+                "IKEv2 is more robust and secure. Migrate when the remote side supports it.",
+                vec![],
+                None,
+                None,
+            );
+        }
+    }
+}
+
+// ----- Live -------------------------------------------------------------------------
+
+fn live_checks(c: &mut Ctx) {
+    let s = c.snap;
+    let Some(l) = &s.live else { return };
+    if let Some(m) = l.mem_pct {
+        if m >= 80.0 {
+            c.add(
+                "live-mem",
+                if m >= 88.0 { Severity::Critical } else { Severity::High },
+                "Performance",
+                format!("Memory usage is {m:.0}%"),
+                "FortiOS enters conserve mode near 88% memory, where it stops inspecting new sessions or fails open/closed. Check session counts, proxy inspection and logging to memory.",
+                vec![],
+                None,
+                None,
+            );
+        }
+    }
+    if let Some(cpu) = l.cpu_pct {
+        if cpu >= 80.0 {
+            c.add("live-cpu", Severity::High, "Performance", format!("CPU usage is {cpu:.0}%"), "High CPU slows management and can drop traffic. Check `diagnose sys top` for the busiest process.", vec![], None, None);
+        }
+    }
+    let off_sw: Vec<String> = s.switches.iter().filter(|w| w.online == Some(false)).map(|w| w.id.clone()).collect();
+    if !off_sw.is_empty() {
+        c.add("live-switch-offline", Severity::High, "Switching", format!("{} FortiSwitch(es) offline", off_sw.len()), "Check FortiLink, uplink cabling and power.", off_sw, None, None);
+    }
+    for w in &s.switches {
+        if let (Some(b), Some(u)) = (w.poe_budget_w, w.poe_used_w) {
+            if b > 0.0 && u / b > 0.9 {
+                c.add(&format!("live-poe-{}", w.id), Severity::Medium, "Switching", format!("{} uses {:.0}% of its PoE budget", w.id, u / b * 100.0), "New PoE devices may not power up.", vec![], None, None);
+            }
+        }
+        let err: Vec<String> = w.ports.iter().filter(|p| p.errors.unwrap_or(0) > 1000).map(|p| format!("{} {} errors", p.name, p.errors.unwrap_or(0))).collect();
+        if !err.is_empty() {
+            c.add(&format!("live-port-errors-{}", w.id), Severity::Medium, "Switching", format!("Ports with errors on {}", w.id), "CRC/frame errors usually mean bad cabling, optics or duplex mismatch.", err, None, None);
+        }
+    }
+    let off_ap: Vec<String> = s.aps.iter().filter(|a| a.admin_enabled && a.online == Some(false)).map(|a| a.name.clone()).collect();
+    if !off_ap.is_empty() {
+        c.add("live-ap-offline", Severity::High, "Wireless", format!("{} FortiAP(s) offline", off_ap.len()), "Check PoE, the switch port and CAPWAP reachability.", off_ap, None, None);
+    }
+    for a in &s.aps {
+        for r in &a.radios {
+            if r.channel_util_pct.unwrap_or(0.0) > 70.0 {
+                c.add(
+                    &format!("live-ap-util-{}-{}", a.serial, r.id),
+                    Severity::Medium,
+                    "Wireless",
+                    format!("{} radio {} channel utilisation {:.0}%", a.name, r.id, r.channel_util_pct.unwrap_or(0.0)),
+                    "A busy channel means slow Wi-Fi. Check for neighbouring APs on the same channel, narrow the channel width, or add capacity.",
+                    vec![format!("channel {:?}, {} clients", r.oper_channel, r.clients.unwrap_or(0))],
+                    None,
+                    None,
+                );
+            }
+            if r.noise_dbm.is_some_and(|n| n > -80.0) {
+                c.add(
+                    &format!("live-ap-noise-{}-{}", a.serial, r.id),
+                    Severity::Low,
+                    "Wireless",
+                    format!("{} radio {} noise floor {:.0} dBm", a.name, r.id, r.noise_dbm.unwrap_or(0.0)),
+                    "A noise floor above -80 dBm suggests non-Wi-Fi interference.",
+                    vec![],
+                    None,
+                    None,
+                );
+            }
+            if r.clients.unwrap_or(0) > 50 {
+                c.add(
+                    &format!("live-ap-clients-{}-{}", a.serial, r.id),
+                    Severity::Low,
+                    "Wireless",
+                    format!("{} radio {} has {} clients", a.name, r.id, r.clients.unwrap_or(0)),
+                    "Many clients on one radio reduces airtime per client. Consider band steering or another AP.",
+                    vec![],
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    for i in &s.interfaces {
+        let e = i.rx_errors.unwrap_or(0) + i.tx_errors.unwrap_or(0);
+        if e > 1000 {
+            c.add(&format!("live-intf-errors-{}", i.name), Severity::Medium, "Interfaces", format!("{} has {} errors", i.name, e), "Check cabling, optics and speed/duplex settings.", vec![], None, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fortios::config::parse;
+
+    const CONF: &str = r#"#config-version=FG1H0F-7.4.5-FW-build2702-240101:opmode=0:vdom=0:user=admin
+config system global
+    set hostname "T"
+    set admintimeout 60
+end
+config system interface
+    edit "wan1"
+        set role wan
+        set ip 203.0.113.2 255.255.255.0
+        set allowaccess ping https ssh http
+    next
+    edit "internal"
+        set role lan
+        set allowaccess ping https ssh telnet
+    next
+end
+config system admin
+    edit "admin"
+        set accprofile "super_admin"
+    next
+end
+config system ha
+    set mode a-p
+    set hbdev "ha" 0
+    set override enable
+end
+config firewall address
+    edit "used"
+    next
+    edit "unused1"
+    next
+    edit "all"
+    next
+end
+config firewall policy
+    edit 1
+        set srcintf "internal"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set service "ALL"
+        set logtraffic disable
+    next
+    edit 2
+        set srcintf "internal"
+        set dstintf "wan1"
+        set srcaddr "used"
+        set dstaddr "all"
+        set action accept
+        set service "HTTPS"
+    next
+    edit 3
+        set status disable
+        set srcintf "internal"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set service "ALL"
+    next
+end
+"#;
+
+    #[test]
+    fn finds_expected_issues() {
+        let d = parse(CONF).unwrap();
+        let s = Snapshot::from_config(&d, "test");
+        let r = analyze(Some(&d), &s);
+        let ids: Vec<&str> = r.findings.iter().map(|f| f.id.as_str()).collect();
+        for want in [
+            "admin-wan-wan1",
+            "admin-cleartext-internal",
+            "admin-timeout",
+            "admin-trusthost-admin",
+            "admin-2fa-admin",
+            "admin-default-name",
+            "policy-anyany-1",
+            "policy-nolog-1",
+            "policy-shadow-2",
+            "policy-disabled",
+            "unused-firewall-address-global",
+            "ha-hbdev",
+            "ha-monitor",
+            "ha-override",
+            "log-remote",
+        ] {
+            assert!(ids.contains(&want), "missing {want}; got {ids:?}");
+        }
+        let unused = r.findings.iter().find(|f| f.id == "unused-firewall-address-global").unwrap();
+        assert_eq!(unused.evidence, vec!["unused1"]);
+        assert!(unused.fix.as_ref().unwrap().contains(&"    delete \"unused1\"".to_string()));
+        let wan = r.findings.iter().find(|f| f.id == "admin-wan-wan1").unwrap();
+        assert_eq!(wan.severity, Severity::Critical);
+        assert!(wan.fix.as_ref().unwrap().contains(&"        set allowaccess ping".to_string()));
+        assert!(r.score < 100);
+    }
+}

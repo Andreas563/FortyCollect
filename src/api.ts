@@ -132,10 +132,319 @@ export const api = {
     invoke<StagedWrite>("write_stage", { deviceId, action, reason }),
   writeCancel: (id: string) => invoke<void>("write_cancel", { id }),
   writeConfirm: (id: string, digest: string) =>
-    invoke<{ sent: boolean; message: string }>("write_confirm", { id, digest }),
+    invoke<{ sent: boolean; message: string; output: string }>("write_confirm", { id, digest }),
   auditRead: () => invoke<AuditReport>("audit_read"),
 };
 
 export function errText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
+}
+
+// ----- FortiOS snapshots -----------------------------------------------------
+
+export type Severity = "critical" | "high" | "medium" | "low" | "info";
+
+export interface Finding {
+  id: string;
+  severity: Severity;
+  category: string;
+  title: string;
+  detail: string;
+  evidence: string[];
+  fix: string[] | null;
+  fix_warning: string | null;
+}
+
+export interface Report {
+  score: number;
+  counts: Partial<Record<Severity, number>>;
+  findings: Finding[];
+}
+
+export interface Interface {
+  name: string;
+  vdom: string | null;
+  kind: string;
+  alias: string | null;
+  role: string;
+  ip: string | null;
+  mode: string;
+  allowaccess: string[];
+  vlanid: number | null;
+  parent: string | null;
+  members: string[];
+  status_up: boolean;
+  description: string | null;
+  link: boolean | null;
+  speed_mbps: number | null;
+  rx_bytes: number | null;
+  tx_bytes: number | null;
+  rx_errors: number | null;
+  tx_errors: number | null;
+}
+
+export interface Policy {
+  id: number;
+  seq: number;
+  vdom: string | null;
+  name: string;
+  enabled: boolean;
+  action: string;
+  srcintf: string[];
+  dstintf: string[];
+  srcaddr: string[];
+  dstaddr: string[];
+  service: string[];
+  internet_service: boolean;
+  users: string[];
+  schedule: string;
+  nat: boolean;
+  logtraffic: string;
+  utm: boolean;
+  profiles: string[];
+  comments: string | null;
+  hit_count: number | null;
+  bytes: number | null;
+  last_used: number | null;
+}
+
+export interface SwitchPort {
+  name: string;
+  description: string | null;
+  native_vlan: string | null;
+  allowed_vlans: string[];
+  admin_up: boolean;
+  poe: boolean | null;
+  link_up: boolean | null;
+  speed: string | null;
+  poe_watts: number | null;
+  peer_device: string | null;
+  peer_is_fortigate: boolean;
+  errors: number | null;
+}
+
+export interface Switch {
+  id: string;
+  serial: string;
+  model: string;
+  description: string | null;
+  fortilink: string | null;
+  ports: SwitchPort[];
+  online: boolean | null;
+  os_version: string | null;
+  ip: string | null;
+  uplink_to: string | null;
+  poe_budget_w: number | null;
+  poe_used_w: number | null;
+  temperature_c: number | null;
+}
+
+export interface Radio {
+  id: number;
+  band: string;
+  mode: string;
+  channels: string[];
+  width: string | null;
+  darrp: boolean;
+  auto_power: boolean;
+  ssids: string[];
+  oper_channel: number | null;
+  tx_power_dbm: number | null;
+  clients: number | null;
+  channel_util_pct: number | null;
+  noise_dbm: number | null;
+  interfering_aps: number | null;
+  tx_retries_pct: number | null;
+}
+
+export interface AccessPoint {
+  serial: string;
+  name: string;
+  model: string;
+  location: string | null;
+  profile: string | null;
+  admin_enabled: boolean;
+  online: boolean | null;
+  ip: string | null;
+  os_version: string | null;
+  clients: number | null;
+  cpu_pct: number | null;
+  mem_pct: number | null;
+  uptime_s: number | null;
+  radios: Radio[];
+  switch: string | null;
+  switch_port: string | null;
+}
+
+export interface Snapshot {
+  source: { kind: string; label: string; collected_at: string | null };
+  system: {
+    hostname: string;
+    alias: string | null;
+    model_code: string | null;
+    model: string | null;
+    version: string | null;
+    build: string | null;
+    timezone: string | null;
+    vdom_mode: boolean;
+    vdoms: string[];
+    admin_https_port: number;
+    admin_ssh_port: number;
+    admin_timeout_min: number;
+    serial: string | null;
+  };
+  ha: {
+    mode: string;
+    group_name: string | null;
+    hbdev: [string, number][];
+    monitor: string[];
+    session_pickup: boolean;
+    override_enabled: boolean;
+    priority: number;
+    mgmt_interfaces: boolean;
+  } | null;
+  interfaces: Interface[];
+  policies: Policy[];
+  switches: Switch[];
+  aps: AccessPoint[];
+  ssids: { name: string; ssid: string; security: string; pmf: string; broadcast: boolean; local_bridging: boolean; radius_mac_auth: boolean }[];
+  ap_profiles: { name: string; platform: string | null; radios: Radio[] }[];
+  vpns: { name: string; interface: string | null; remote_gw: string | null; ike_version: number; proposals: string[]; dhgrp: string[]; kind: string; dpd: string; up: boolean | null }[];
+  sdwan: { enabled: boolean; members: string[]; health_checks: string[]; rules: number } | null;
+  routing: { static_routes: number; default_routes: number; bgp_as: string | null; bgp_neighbors: number; ospf_areas: string[] };
+  objects: { addresses: number; address_groups: number; services: number; service_groups: number; vips: number; ippools: number };
+  admins: { name: string; profile: string; trusted_hosts: string[]; two_factor: boolean; remote: boolean; api: boolean }[];
+  live: {
+    cpu_pct: number | null;
+    mem_pct: number | null;
+    sessions: number | null;
+    session_rate: number | null;
+    uptime_s: number | null;
+    ha_peers: { hostname: string; serial: string; role: string; priority: number | null }[];
+    errors: string[];
+  } | null;
+}
+
+export interface SnapshotView {
+  id: string;
+  device_id: string | null;
+  snapshot: Snapshot;
+  report: Report;
+}
+
+export interface SnapshotListItem {
+  id: string;
+  device_id: string | null;
+  kind: string;
+  label: string;
+  hostname: string;
+  model: string | null;
+  version: string | null;
+  collected_at: string | null;
+  score: number;
+  findings: number;
+  high: number;
+  switches: number;
+  aps: number;
+  switches_offline: number;
+  aps_offline: number;
+  cpu: number | null;
+  mem: number | null;
+  sessions: number | null;
+}
+
+export type TrustIssue =
+  | { status: "trust_required"; channel: "https" | "ssh"; fingerprint: string }
+  | { status: "identity_changed"; channel: "https" | "ssh"; expected: string; got: string };
+
+export type CollectOutcome =
+  | { status: "ok"; snapshot_id: string; warnings: string[] }
+  | TrustIssue
+  | { status: "failed"; message: string };
+
+export interface Session {
+  proto: string;
+  src: string;
+  sport: number;
+  dst: string;
+  dport: number;
+  srcintf: string;
+  dstintf: string;
+  policy_id: number | null;
+  duration_s: number;
+  expiry_s: number;
+  sent_bytes: number;
+  rcvd_bytes: number;
+  sent_pkts: number;
+  rcvd_pkts: number;
+  nat_src: string | null;
+  app: string | null;
+  country: string | null;
+  user: string | null;
+  shaper: string | null;
+}
+
+export interface SessionFilter {
+  srcaddr?: string | null;
+  dstaddr?: string | null;
+  dstport?: number | null;
+  policyid?: number | null;
+  protocol?: string | null;
+  count?: number | null;
+}
+
+export interface SessionSuggestion {
+  severity: string;
+  title: string;
+  detail: string;
+  filter: SessionFilter | null;
+}
+
+export interface SessionReport {
+  sessions: Session[];
+  total_reported: number | null;
+  suggestions: SessionSuggestion[];
+  top_sources: [string, number, number][];
+  top_destinations: [string, number, number][];
+  top_ports: [string, number][];
+}
+
+export type SessionsOutcome = { status: "ok"; report: SessionReport } | TrustIssue | { status: "failed"; message: string };
+
+export type CliOutcome =
+  | { status: "ok"; output: string }
+  | { status: "needs_confirmation"; why: string }
+  | TrustIssue
+  | { status: "failed"; message: string };
+
+export const net = {
+  snapshotList: () => invoke<SnapshotListItem[]>("snapshot_list"),
+  snapshotGet: (id: string) => invoke<SnapshotView>("snapshot_get", { id }),
+  snapshotRemove: (id: string) => invoke<void>("snapshot_remove", { id }),
+  configImport: () => invoke<string | null>("config_import"),
+  deviceCollect: (deviceId: string) => invoke<CollectOutcome>("device_collect", { deviceId }),
+  deviceTrust: (deviceId: string, channel: string, fingerprint: string) => invoke<void>("device_trust", { deviceId, channel, fingerprint }),
+  deviceUntrust: (deviceId: string, channel: string) => invoke<void>("device_untrust", { deviceId, channel }),
+  sessionsFetch: (deviceId: string, filter: SessionFilter) => invoke<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
+  cliRead: (deviceId: string, command: string) => invoke<CliOutcome>("cli_read", { deviceId, command }),
+};
+
+export function fmtBytes(n: number | null | undefined): string {
+  if (n == null) return "";
+  const u = ["B", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1000 && i < u.length - 1) {
+    v /= 1000;
+    i++;
+  }
+  return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
+}
+
+export function fmtDuration(s: number | null | undefined): string {
+  if (s == null) return "";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }

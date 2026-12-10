@@ -342,9 +342,9 @@ pub async fn execute_write(dev: &Device, action: &WriteAction) -> Result<String,
             let v = rest.send_write(method, path, body.as_ref()).await.map_err(|e| e.to_string())?;
             Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
-        WriteAction::Cli { lines } => {
+        WriteAction::Cli { lines, hold_secs } => {
             let s = ssh_for(dev).await.ok_or("no SSH credentials stored for this FortiGate")?.map_err(|e| e.to_string())?;
-            let out = s.run_script(lines).await.map_err(|e| e.to_string());
+            let out = s.run_script(lines, *hold_secs).await.map_err(|e| e.to_string());
             s.close().await;
             out
         }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { SnapshotView, Switch } from "../api";
+import { errText, LldpReport, net, SnapshotView, Switch } from "../api";
+import { useTrust } from "./TrustDialog";
 
 interface Node {
   id: string;
@@ -23,7 +24,9 @@ const NODE_H = 56;
 const GAP_X = 24;
 const GAP_Y = 70;
 
-function buildGraph(switches: Switch[]) {
+const UNKNOWN = "?";
+
+function buildGraph(switches: Switch[], lldp: LldpReport | null) {
   const byKey = new Map<string, Switch>();
   for (const s of switches) {
     byKey.set(s.id, s);
@@ -55,6 +58,22 @@ function buildGraph(switches: Switch[]) {
   // Each ISL is reported from both ends: halve the link counts.
   for (const e of edges.values()) if (e.a !== FGT && e.b !== FGT) e.links = Math.max(1, Math.round(e.links / 2));
 
+  // LLDP: add links FortiOS did not report, and draw unknown neighbours.
+  const unknownIds: string[] = [];
+  if (lldp) {
+    const has = (a: string, b: string) => edges.has([a, b].sort().join("|"));
+    for (const n of lldp.neighbors) {
+      if (n.kind === "switch" && n.known_as && n.known_as !== n.switch && !has(n.switch, n.known_as)) addEdge(n.switch, n.known_as, true);
+      if (n.kind === "fortigate" && !has(FGT, n.switch)) addEdge(FGT, n.switch, true);
+    }
+    for (const u of lldp.unknown) {
+      if (!u.looks_like_switch && !/B|R/i.test(u.capability)) continue; // phones, PCs and the like are not drawn
+      const id = UNKNOWN + u.name;
+      unknownIds.push(id);
+      for (const [sw] of u.links) addEdge(sw, id, true);
+    }
+  }
+
   // BFS levels from the FortiGate.
   const adj = new Map<string, string[]>();
   for (const e of edges.values()) {
@@ -75,13 +94,41 @@ function buildGraph(switches: Switch[]) {
     }
   }
   const unreached = switches.filter((s) => !level.has(s.id));
-  return { edges: [...edges.values()], level, parent, order, unreached, adj };
+  return { edges: [...edges.values()], level, parent, order, unreached, adj, unknownIds };
 }
 
-export function Topology({ v }: { v: SnapshotView }) {
+export function Topology({ v, label, onEditPorts }: { v: SnapshotView; label: string; onEditPorts: (sw: string) => void }) {
   const s = v.snapshot;
   const [sel, setSel] = useState<string | null>(null);
-  const g = useMemo(() => buildGraph(s.switches), [s.switches]);
+  const [lldp, setLldp] = useState<LldpReport | null>(null);
+  const [lldpBusy, setLldpBusy] = useState(false);
+  const [lldpErr, setLldpErr] = useState<string | null>(null);
+  const ask = useTrust();
+  const g = useMemo(() => buildGraph(s.switches, lldp), [s.switches, lldp]);
+
+  async function runLldp() {
+    if (!v.device_id) return;
+    setLldpBusy(true);
+    setLldpErr(null);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const o = await net.lldpCheck(v.device_id);
+        if (o.status === "ok") {
+          setLldp(o.data);
+          break;
+        }
+        if (o.status === "failed") {
+          setLldpErr(o.message);
+          break;
+        }
+        if (!(await ask(v.device_id, label, o))) break;
+      }
+    } catch (e) {
+      setLldpErr(errText(e));
+    } finally {
+      setLldpBusy(false);
+    }
+  }
   const hasLinks = g.edges.length > 0;
   const apsBySwitch = useMemo(() => {
     const m = new Map<string, number>();
@@ -141,6 +188,11 @@ export function Topology({ v }: { v: SnapshotView }) {
     if (w.poe_budget_w && w.poe_used_w && w.poe_used_w / w.poe_budget_w > 0.9) sugg.push({ sev: "medium", text: `${w.id} uses ${Math.round((w.poe_used_w / w.poe_budget_w) * 100)}% of its PoE budget.` });
   }
   for (const f of v.report.findings.filter((f) => f.category === "Switching")) sugg.push({ sev: f.severity, text: f.title });
+  if (lldp) {
+    for (const i of lldp.issues) sugg.unshift({ sev: i.severity, text: `LLDP: ${i.text}` });
+    if (lldp.issues.length === 0) sugg.unshift({ sev: "info", text: `LLDP: all ${lldp.checked} switches are connected as FortiOS expects.` });
+    for (const e of lldp.errors) sugg.push({ sev: "low", text: `LLDP check could not read ${e}` });
+  }
 
   const selSw = s.switches.find((w) => w.id === sel);
 
@@ -151,8 +203,15 @@ export function Topology({ v }: { v: SnapshotView }) {
         <span className="muted">
           {s.switches.length} FortiSwitches
           {s.source.kind === "live" && ` · ${s.switches.filter((w) => w.online).length} online`}
+          {lldp && ` · LLDP: ${lldp.neighbors.length} neighbours, ${lldp.unknown.length} unknown`}
         </span>
+        {v.device_id && s.switches.length > 0 && (
+          <button className="btn btn-small" onClick={runLldp} disabled={lldpBusy} title="Runs a read-only LLDP diagnose on every switch over SSH">
+            {lldpBusy ? `Checking ${s.switches.length} switches…` : lldp ? "Run LLDP check again" : "Run LLDP check"}
+          </button>
+        )}
       </div>
+      {lldpErr && <div className="callout callout-error">{lldpErr}</div>}
       {!hasLinks && (
         <div className="callout callout-warn">
           {s.source.kind === "live"
@@ -198,7 +257,26 @@ export function Topology({ v }: { v: SnapshotView }) {
                   </g>
                 );
               }
-              const w = n.sw!;
+              if (n.id.startsWith(UNKNOWN)) {
+                const u = lldp?.unknown.find((x) => UNKNOWN + x.name === n.id);
+                return (
+                  <g key={n.id} transform={`translate(${n.x},${n.y})`}>
+                    <title>{`Unknown LLDP neighbour ${n.id.slice(1)}\n${u?.links.map(([a, b, c]) => `${a} ${b} ↔ ${c}`).join("\n") ?? ""}`}</title>
+                    <rect width={NODE_W} height={NODE_H} rx={8} className="node-unknown" />
+                    <text x={10} y={20} className="node-title">
+                      {n.id.slice(1, 19)}
+                    </text>
+                    <text x={10} y={36} className="node-sub">
+                      unknown {u?.looks_like_switch ? "switch" : "device"} ({u?.capability})
+                    </text>
+                    <text x={10} y={50} className="node-sub">
+                      via {u?.links.map(([a, b]) => `${a} ${b}`).join(", ").slice(0, 22)}
+                    </text>
+                  </g>
+                );
+              }
+              const w = n.sw;
+              if (!w) return null;
               const portsUp = w.ports.filter((p) => p.link_up).length;
               const st = w.online == null ? "unknown" : w.online ? "up" : "down";
               const aps = apsBySwitch.get(w.id) ?? 0;
@@ -233,16 +311,26 @@ export function Topology({ v }: { v: SnapshotView }) {
               </div>
             ))}
           </div>
-          {selSw ? <SwitchPanel w={selSw} aps={s.aps.filter((a) => a.switch === selSw.id)} /> : <div className="card muted">Click a switch to see its ports.</div>}
+          {selSw ? (
+            <SwitchPanel w={selSw} aps={s.aps.filter((a) => a.switch === selSw.id)} lldp={lldp} onEdit={() => onEditPorts(selSw.id)} />
+          ) : (
+            <div className="card muted">Click a switch to see its ports.</div>
+          )}
       </div>
     </div>
   );
 }
 
-function SwitchPanel({ w, aps }: { w: Switch; aps: { name: string; switch_port: string | null }[] }) {
+function SwitchPanel({ w, aps, lldp, onEdit }: { w: Switch; aps: { name: string; switch_port: string | null }[]; lldp: LldpReport | null; onEdit: () => void }) {
+  const nb = lldp?.neighbors.filter((n) => n.switch === w.id) ?? [];
   return (
     <div className="card">
-      <h2>{w.id}</h2>
+      <div className="row">
+        <h2 className="grow">{w.id}</h2>
+        <button className="btn btn-small" onClick={onEdit}>
+          Ports & VLANs…
+        </button>
+      </div>
       <dl className="kv">
         <dt>Model</dt>
         <dd>
@@ -303,6 +391,28 @@ function SwitchPanel({ w, aps }: { w: Switch; aps: { name: string; switch_port: 
           );
         })}
       </div>
+      {nb.length > 0 && (
+        <table className="table small" style={{ marginTop: 8 }}>
+          <thead>
+            <tr>
+              <th>Port</th>
+              <th>LLDP neighbour</th>
+              <th>Remote port</th>
+              <th>Kind</th>
+            </tr>
+          </thead>
+          <tbody>
+            {nb.map((n) => (
+              <tr key={n.port} className={n.kind === "unknown" ? "flagged" : ""}>
+                <td className="mono">{n.port}</td>
+                <td>{n.known_as ?? n.device}</td>
+                <td className="mono">{n.remote_port}</td>
+                <td>{n.kind}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <div className="legend small muted">
         <span className="port p-up" /> up <span className="port p-isl" /> uplink/ISL <span className="port p-down" /> down <span className="port p-unknown" /> unknown
       </div>

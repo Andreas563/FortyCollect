@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { api, errText, Mode, StagedWrite } from "../api";
+import { api, errText, Mode, SendOutcome, StagedWrite } from "../api";
 
 interface Props {
   staged: StagedWrite;
   mode: Mode;
-  onClose: (result?: { sent: boolean; message: string; output: string }) => void;
+  onClose: (result?: SendOutcome) => void;
   onArm: () => void;
 }
 

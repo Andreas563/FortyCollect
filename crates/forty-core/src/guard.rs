@@ -61,6 +61,11 @@ pub enum WriteAction {
     Cli {
         /// One CLI line per entry, sent in order.
         lines: Vec<String>,
+        /// Keep the SSH session open this many seconds after the last line
+        /// (max 300) so debug output such as a flow trace can be captured.
+        /// Closing the session also stops console debug output.
+        #[serde(default)]
+        hold_secs: u32,
     },
 }
 
@@ -225,7 +230,10 @@ fn validate_action(a: &WriteAction) -> Result<()> {
                 return Err(Error::Invalid("API path must start with /api/v2/".into()));
             }
         }
-        WriteAction::Cli { lines } => {
+        WriteAction::Cli { lines, hold_secs } => {
+            if *hold_secs > 300 {
+                return Err(Error::Invalid("hold time can be at most 300 seconds".into()));
+            }
             if lines.is_empty() || lines.iter().all(|l| l.trim().is_empty()) {
                 return Err(Error::Invalid("no CLI commands given".into()));
             }
@@ -256,7 +264,7 @@ pub fn render(t: &Target, a: &WriteAction) -> String {
             }
             s
         }
-        WriteAction::Cli { lines } => {
+        WriteAction::Cli { lines, hold_secs } => {
             let mut s = format!(
                 "# SSH {}@{}:{}\n",
                 t.ssh_username.as_deref().unwrap_or("<user>"),
@@ -266,6 +274,9 @@ pub fn render(t: &Target, a: &WriteAction) -> String {
             for l in lines {
                 s.push_str(l);
                 s.push('\n');
+            }
+            if *hold_secs > 0 {
+                s.push_str(&format!("# (session kept open {hold_secs} s to capture output, then closed)\n"));
             }
             s
         }
@@ -282,6 +293,8 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose sys top",
     "diagnose sys top-summary",
     "diagnose sys ha status",
+    "diagnose firewall auth list",
+    "get wireless-controller wtp-status",
     "diagnose sys ha checksum show",
     "diagnose sys ha checksum cluster",
     "diagnose sys sdwan health-check",
@@ -326,7 +339,6 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose wireless-controller wlac -d sta",
     "diagnose sys ha status",
     "diagnose sys ha checksum",
-    "diagnose sys top-summary",
     "diagnose hardware sysinfo memory",
     "diagnose ips anomaly list",
 ];
@@ -423,7 +435,7 @@ mod tests {
     }
 
     fn cli() -> WriteAction {
-        WriteAction::Cli { lines: vec!["config system global".into(), "set admintimeout 10".into(), "end".into()] }
+        WriteAction::Cli { lines: vec!["config system global".into(), "set admintimeout 10".into(), "end".into()], hold_secs: 0 }
     }
 
     #[test]

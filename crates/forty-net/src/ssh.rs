@@ -113,7 +113,7 @@ impl SshSession {
     }
 
     /// Run a released write script in an interactive shell.
-    pub async fn run_script(&self, lines: &[String]) -> Result<String, NetError> {
+    pub async fn run_script(&self, lines: &[String], hold_secs: u32) -> Result<String, NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
         let mut script = String::new();
@@ -121,9 +121,33 @@ impl SshSession {
             script.push_str(l);
             script.push('\n');
         }
-        script.push_str("exit\n");
+        if hold_secs == 0 {
+            script.push_str("exit\n");
+            ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
+            return collect(&mut ch, Duration::from_secs(180)).await;
+        }
+        // Keep the console open to capture debug output, then leave.
         ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        collect(&mut ch, Duration::from_secs(180)).await
+        let mut out = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_secs(hold_secs as u64);
+        loop {
+            match tokio::time::timeout_at(until, ch.wait()).await {
+                Err(_) => break,
+                Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                    out.extend_from_slice(&data);
+                    if out.len() > MAX_OUTPUT {
+                        break;
+                    }
+                }
+                Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                    return Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"));
+                }
+                Ok(_) => {}
+            }
+        }
+        ch.data(&b"exit\n"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        let rest = collect(&mut ch, Duration::from_secs(30)).await.unwrap_or_default();
+        Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n") + &rest)
     }
 
     pub async fn close(self) {

@@ -117,6 +117,9 @@ pub struct Draft {
     pub title: String,
     pub lines: Vec<String>,
     pub created_at: String,
+    /// Seconds to keep the session open to capture debug output.
+    #[serde(default)]
+    pub hold_secs: u32,
 }
 
 #[derive(Serialize, Deserialize)]

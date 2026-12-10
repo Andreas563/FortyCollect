@@ -1,21 +1,14 @@
 import { useMemo, useState } from "react";
 import { Finding, Severity, SnapshotView } from "../api";
+import { adhoc, useChanges } from "../changes";
 import { Score } from "./Fleet";
 
 const SEV: Severity[] = ["critical", "high", "medium", "low", "info"];
 
-export function FindingCard({
-  f,
-  compact,
-  canStage,
-  onStage,
-}: {
-  f: Finding;
-  compact?: boolean;
-  canStage: boolean;
-  onStage: (lines: string[], reason: string) => void;
-}) {
+export function FindingCard({ f, compact, v, label }: { f: Finding; compact?: boolean; v: SnapshotView; label: string }) {
+  const c = useChanges();
   const [open, setOpen] = useState(false);
+  const inList = !!c.forKey(label, `fix:${f.id}`);
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     if (!f.fix) return;
@@ -54,13 +47,20 @@ export function FindingCard({
                 <button className="btn btn-small" onClick={copy}>
                   {copied ? "Copied" : "Copy"}
                 </button>
-                {canStage ? (
-                  <button className="btn btn-small btn-primary" onClick={() => onStage(f.fix!, `Best practice: ${f.title}`)}>
-                    Review and send…
+                <button
+                  className="btn btn-small"
+                  disabled={inList}
+                  onClick={() => c.upsert({ device_id: v.device_id, device_label: label, key: `fix:${f.id}`, title: `Fix: ${f.title}`, lines: f.fix! })}
+                  title="Add to the change list. Nothing is sent."
+                >
+                  {inList ? "In changes ✓" : "Add to changes"}
+                </button>
+                {c.armed && v.device_id && (
+                  <button className="btn btn-small btn-danger" onClick={() => c.push([adhoc(v.device_id, label, `Fix: ${f.title}`, f.fix!)])} title="Push only this fix">
+                    Push this fix…
                   </button>
-                ) : (
-                  <span className="muted small">Offline file: copy the CLI, or connect to the FortiGate to send it from here.</span>
                 )}
+                {!v.device_id && <span className="muted small">Offline file: copy the CLI, or connect to the FortiGate to push it from here.</span>}
               </div>
             </>
           )}
@@ -70,7 +70,7 @@ export function FindingCard({
   );
 }
 
-export function BestPractice({ v, onStageFix }: { v: SnapshotView; onStageFix: (lines: string[], reason: string) => void }) {
+export function BestPractice({ v, label }: { v: SnapshotView; label: string }) {
   const [sev, setSev] = useState<Set<Severity>>(new Set(SEV));
   const [cat, setCat] = useState<string>("all");
   const cats = useMemo(() => Array.from(new Set(v.report.findings.map((f) => f.category))).sort(), [v]);
@@ -83,8 +83,8 @@ export function BestPractice({ v, onStageFix }: { v: SnapshotView; onStageFix: (
         <Score v={v.report.score} />
       </div>
       <p className="muted">
-        Checks for FortiOS 7.4+ hardening, policy hygiene, unused objects, HA, wireless, VPN and (when live) health. Fixes open the
-        confirmation pop-up with the exact CLI before anything is sent.
+        Checks for FortiOS 7.4+ hardening, policy hygiene, unused objects, HA, wireless, VPN and (when live) health. Add fixes to the
+        change list, or in write mode push a single fix. Every push shows the exact CLI first.
       </p>
       <div className="row">
         {SEV.map((s) => (
@@ -111,78 +111,10 @@ export function BestPractice({ v, onStageFix }: { v: SnapshotView; onStageFix: (
       </div>
       <div>
         {list.map((f) => (
-          <FindingCard key={f.id} f={f} canStage={!!v.device_id} onStage={onStageFix} />
+          <FindingCard key={f.id} f={f} v={v} label={label} />
         ))}
         {list.length === 0 && <p className="muted">Nothing to show with these filters.</p>}
       </div>
-    </div>
-  );
-}
-
-export function Policies({ v }: { v: SnapshotView }) {
-  const [q, setQ] = useState("");
-  const ql = q.toLowerCase();
-  const live = v.snapshot.source.kind === "live";
-  const flagged = new Set(
-    v.report.findings
-      .filter((f) => f.id.startsWith("policy-"))
-      .map((f) => Number(f.id.split("-").pop()))
-      .filter((n) => !Number.isNaN(n)),
-  );
-  const list = v.snapshot.policies.filter(
-    (p) =>
-      !ql ||
-      [p.name, String(p.id), ...p.srcintf, ...p.dstintf, ...p.srcaddr, ...p.dstaddr, ...p.service].some((x) => x.toLowerCase().includes(ql)),
-  );
-  return (
-    <div className="page">
-      <div className="row">
-        <h1 className="grow">Firewall policies</h1>
-        <input placeholder="Filter by name, ID, interface, address, service…" value={q} onChange={(e) => setQ(e.target.value)} style={{ minWidth: 320 }} />
-      </div>
-      <table className="table policy-table">
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Name</th>
-            <th>From → To</th>
-            <th>Source</th>
-            <th>Destination</th>
-            <th>Service</th>
-            <th>Action</th>
-            <th>NAT</th>
-            <th>Security</th>
-            <th>Log</th>
-            {live && <th>Hits</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {list.map((p) => (
-            <tr key={`${p.vdom}-${p.id}`} className={`${p.enabled ? "" : "disabled"} ${flagged.has(p.id) ? "flagged" : ""}`}>
-              <td className="mono">{p.id}</td>
-              <td>
-                {p.name}
-                {p.comments && <div className="muted small">{p.comments}</div>}
-              </td>
-              <td className="small">
-                {p.srcintf.join(", ")} → {p.dstintf.join(", ")}
-              </td>
-              <td className="small">{p.srcaddr.join(", ")}{p.users.length > 0 && <div className="muted">{p.users.join(", ")}</div>}</td>
-              <td className="small">{p.dstaddr.join(", ")}</td>
-              <td className="small">{p.service.join(", ")}</td>
-              <td>
-                <span className={`tag ${p.action === "accept" ? "tag-ok" : "tag-bad"}`}>{p.action}</span>
-              </td>
-              <td>{p.nat ? "NAT" : ""}</td>
-              <td className="small" title={p.profiles.join("\n")}>
-                {p.utm ? `${p.profiles.length} profiles` : ""}
-              </td>
-              <td className={p.logtraffic === "disable" ? "text-bad" : ""}>{p.logtraffic}</td>
-              {live && <td className={p.hit_count === 0 ? "muted" : ""}>{p.hit_count?.toLocaleString() ?? ""}</td>}
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

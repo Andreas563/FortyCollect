@@ -66,7 +66,7 @@ export type HttpMethod = "POST" | "PUT" | "DELETE";
 
 export type WriteAction =
   | { kind: "api"; method: HttpMethod; path: string; body: unknown | null }
-  | { kind: "cli"; lines: string[] };
+  | { kind: "cli"; lines: string[]; hold_secs?: number };
 
 export interface StagedWrite {
   id: string;
@@ -77,6 +77,28 @@ export interface StagedWrite {
   reason: string;
   created_at: string;
   expires_at: string;
+}
+
+export interface SendOutcome {
+  sent: boolean;
+  message: string;
+  output: string;
+  /** FortiOS error lines found in the CLI output. */
+  errors: string[];
+}
+
+/** A prepared change. Saved encrypted in the vault until it is pushed or removed. */
+export interface Draft {
+  id: string;
+  device_id: string | null;
+  device_label: string;
+  /** Edits of the same object share a key and replace each other. */
+  key: string;
+  title: string;
+  lines: string[];
+  created_at: string;
+  /** Seconds to keep the SSH session open to capture debug output. */
+  hold_secs?: number;
 }
 
 export type CliClass = { class: "read" } | { class: "write"; why: string };
@@ -131,8 +153,9 @@ export const api = {
   writeStage: (deviceId: string, action: WriteAction, reason: string) =>
     invoke<StagedWrite>("write_stage", { deviceId, action, reason }),
   writeCancel: (id: string) => invoke<void>("write_cancel", { id }),
-  writeConfirm: (id: string, digest: string) =>
-    invoke<{ sent: boolean; message: string; output: string }>("write_confirm", { id, digest }),
+  writeConfirm: (id: string, digest: string) => invoke<SendOutcome>("write_confirm", { id, digest }),
+  draftsGet: () => invoke<Draft[]>("drafts_get"),
+  draftsSet: (drafts: Draft[]) => invoke<void>("drafts_set", { drafts }),
   auditRead: () => invoke<AuditReport>("audit_read"),
 };
 
@@ -175,6 +198,7 @@ export interface Interface {
   members: string[];
   status_up: boolean;
   description: string | null;
+  fortilink: boolean;
   link: boolean | null;
   speed_mbps: number | null;
   rx_bytes: number | null;
@@ -203,6 +227,7 @@ export interface Policy {
   utm: boolean;
   profiles: string[];
   comments: string | null;
+  section: string | null;
   hit_count: number | null;
   bytes: number | null;
   last_used: number | null;
@@ -213,6 +238,9 @@ export interface SwitchPort {
   description: string | null;
   native_vlan: string | null;
   allowed_vlans: string[];
+  untagged_vlans: string[];
+  allowed_vlans_all: boolean;
+  security_policy: string | null;
   admin_up: boolean;
   poe: boolean | null;
   link_up: boolean | null;
@@ -229,6 +257,7 @@ export interface Switch {
   model: string;
   description: string | null;
   fortilink: string | null;
+  vdom: string | null;
   ports: SwitchPort[];
   online: boolean | null;
   os_version: string | null;
@@ -323,6 +352,22 @@ export interface Snapshot {
     ha_peers: { hostname: string; serial: string; role: string; priority: number | null }[];
     errors: string[];
   } | null;
+  names: ObjectNames;
+}
+
+export interface NamedRef {
+  name: string;
+  vdom: string | null;
+}
+
+export interface ObjectNames {
+  addresses: NamedRef[];
+  address_groups: NamedRef[];
+  services: NamedRef[];
+  service_groups: NamedRef[];
+  schedules: NamedRef[];
+  switch_vlans: NamedRef[];
+  port_security_policies: NamedRef[];
 }
 
 export interface SnapshotView {
@@ -417,6 +462,65 @@ export type CliOutcome =
   | TrustIssue
   | { status: "failed"; message: string };
 
+export type Fetched<T> = { status: "ok"; data: T } | TrustIssue | { status: "failed"; message: string };
+
+export interface Client {
+  mac: string;
+  ip: string | null;
+  hostname: string | null;
+  vendor: string | null;
+  os: string | null;
+  user: string | null;
+  interface: string | null;
+  vlan: number | null;
+  connection: "wifi" | "wired" | "unknown";
+  ssid: string | null;
+  ap: string | null;
+  band: string | null;
+  signal_dbm: number | null;
+  switch: string | null;
+  port: string | null;
+  online: boolean | null;
+  sources: string[];
+}
+
+export interface ClientsReport {
+  clients: Client[];
+  errors: string[];
+}
+
+export interface LogQuery {
+  device: string;
+  category: string;
+  rows: number;
+  start: number;
+  filters: string[];
+}
+
+export interface LogPage {
+  rows: Record<string, unknown>[];
+  total: number | null;
+  path: string;
+}
+
+export interface LldpNeighbor {
+  switch: string;
+  port: string;
+  device: string;
+  remote_port: string;
+  capability: string;
+  kind: "switch" | "fortigate" | "ap" | "unknown";
+  known_as: string | null;
+}
+
+export interface LldpReport {
+  checked: number;
+  neighbors: LldpNeighbor[];
+  unknown: { name: string; capability: string; looks_like_switch: boolean; links: [string, string, string][] }[];
+  issues: { severity: string; switch: string; port: string | null; text: string }[];
+  errors: string[];
+}
+
 export const net = {
   snapshotList: () => invoke<SnapshotListItem[]>("snapshot_list"),
   snapshotGet: (id: string) => invoke<SnapshotView>("snapshot_get", { id }),
@@ -427,6 +531,9 @@ export const net = {
   deviceUntrust: (deviceId: string, channel: string) => invoke<void>("device_untrust", { deviceId, channel }),
   sessionsFetch: (deviceId: string, filter: SessionFilter) => invoke<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
   cliRead: (deviceId: string, command: string) => invoke<CliOutcome>("cli_read", { deviceId, command }),
+  clientsFetch: (deviceId: string) => invoke<Fetched<ClientsReport>>("clients_fetch", { deviceId }),
+  logsFetch: (deviceId: string, query: LogQuery) => invoke<Fetched<LogPage>>("logs_fetch", { deviceId, query }),
+  lldpCheck: (deviceId: string) => invoke<Fetched<LldpReport>>("lldp_check", { deviceId }),
 };
 
 export function fmtBytes(n: number | null | undefined): string {

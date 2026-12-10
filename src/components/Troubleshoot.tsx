@@ -1,48 +1,164 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, CliClass, errText, net, SnapshotView } from "../api";
+import { adhoc, useChanges } from "../changes";
 import { useTrust } from "./TrustDialog";
 
-const PRESETS: { group: string; items: [string, string][] }[] = [
+/**
+ * Command library. `read` commands run at once over SSH (they are on the
+ * read-only allow-list). `push` commands change debug or session state, so
+ * they are shown only in write mode and go through the push pop-up.
+ * {name} placeholders are filled from the inputs shown with the command.
+ */
+interface Cmd {
+  name: string;
+  lines: string[];
+  kind: "read" | "push";
+  params?: string[];
+  /** Seconds to keep the session open to capture debug output. */
+  hold?: number;
+  warn?: string;
+  /** Lines that undo debug state, shown as a separate push. */
+  stop?: string[];
+}
+
+const LIB: { group: string; items: Cmd[] }[] = [
   {
     group: "System",
     items: [
-      ["Status", "get system status"],
-      ["Performance", "get system performance status"],
-      ["Top processes", "diagnose sys top 2 20 1"],
-      ["HA status", "get system ha status"],
-      ["Crash log", "diagnose debug crashlog read"],
+      { name: "Status", kind: "read", lines: ["get system status"] },
+      { name: "Performance", kind: "read", lines: ["get system performance status"] },
+      { name: "Top processes", kind: "read", lines: ["diagnose sys top 2 20 1"] },
+      { name: "Memory detail", kind: "read", lines: ["diagnose hardware sysinfo memory"] },
+      { name: "Crash log", kind: "read", lines: ["diagnose debug crashlog read"] },
+      { name: "FortiGuard versions", kind: "read", lines: ["diagnose autoupdate versions"] },
+      { name: "HA status", kind: "read", lines: ["get system ha status"] },
+      { name: "HA checksums", kind: "read", lines: ["diagnose sys ha checksum cluster"] },
+      { name: "NIC details", kind: "read", lines: ["diagnose hardware deviceinfo nic {interface}"], params: ["interface"] },
+      { name: "Update FortiGuard now", kind: "push", lines: ["execute update-now"] },
     ],
   },
   {
-    group: "Network",
+    group: "Routing & SD-WAN",
     items: [
-      ["Interfaces", "get system interface physical"],
-      ["ARP table", "get system arp"],
-      ["Routing table", "get router info routing-table all"],
-      ["BGP summary", "get router info bgp summary"],
-      ["OSPF neighbours", "get router info ospf neighbor"],
-      ["SD-WAN health", "diagnose sys sdwan health-check"],
-      ["SD-WAN members", "diagnose sys sdwan member"],
+      { name: "Routing table", kind: "read", lines: ["get router info routing-table all"] },
+      { name: "Route to IP", kind: "read", lines: ["get router info routing-table details {ip}"], params: ["ip"] },
+      { name: "Policy routes", kind: "read", lines: ["diagnose firewall proute list"] },
+      { name: "BGP summary", kind: "read", lines: ["get router info bgp summary"] },
+      { name: "BGP neighbours", kind: "read", lines: ["get router info bgp neighbors"] },
+      { name: "OSPF neighbours", kind: "read", lines: ["get router info ospf neighbor"] },
+      { name: "SD-WAN health", kind: "read", lines: ["diagnose sys sdwan health-check"] },
+      { name: "SD-WAN members", kind: "read", lines: ["diagnose sys sdwan member"] },
+      { name: "SD-WAN rules", kind: "read", lines: ["diagnose sys sdwan service"] },
+      { name: "Link monitor", kind: "read", lines: ["diagnose sys link-monitor status"] },
     ],
   },
   {
-    group: "Firewall & VPN",
+    group: "Firewall & sessions",
     items: [
-      ["Session stats", "diagnose sys session stat"],
-      ["IPsec tunnels", "get vpn ipsec tunnel summary"],
-      ["IKE gateways", "diagnose vpn ike gateway list"],
+      { name: "Session stats", kind: "read", lines: ["diagnose sys session stat"] },
+      { name: "Which policy matches?", kind: "read", lines: ["diagnose firewall iprope lookup {src} {sport} {dst} {dport} {proto} {in_interface}"], params: ["src", "sport", "dst", "dport", "proto", "in_interface"] },
+      { name: "Sessions to IP", kind: "push", lines: ["diagnose sys session filter clear", "diagnose sys session filter dst {ip}", "diagnose sys session list"], params: ["ip"] },
+      { name: "Sessions from IP", kind: "push", lines: ["diagnose sys session filter clear", "diagnose sys session filter src {ip}", "diagnose sys session list"], params: ["ip"] },
+      {
+        name: "Clear sessions to IP",
+        kind: "push",
+        lines: ["diagnose sys session filter clear", "diagnose sys session filter dst {ip}", "diagnose sys session clear"],
+        params: ["ip"],
+        warn: "Drops every matching session. Users reconnect.",
+      },
+      { name: "Logged-in firewall users", kind: "read", lines: ["diagnose firewall auth list"] },
+      { name: "Device inventory", kind: "read", lines: ["diagnose user device list"] },
+      { name: "ARP table", kind: "read", lines: ["get system arp"] },
+      { name: "Clear ARP table", kind: "push", lines: ["execute clear system arp table"], warn: "Traffic pauses briefly while ARP is relearned." },
+      { name: "DHCP leases", kind: "read", lines: ["execute dhcp lease-list"] },
     ],
   },
   {
-    group: "Switching & Wi-Fi",
+    group: "Packet capture & debug",
     items: [
-      ["FortiSwitch status", "execute switch-controller get-conn-status"],
-      ["Switch physical links", "execute switch-controller get-physical-conn standard"],
-      ["FortiAP status", "diagnose wireless-controller wlac -c wtp"],
-      ["Wi-Fi clients", "diagnose wireless-controller wlac -d sta"],
+      {
+        name: "Sniffer (100 packets)",
+        kind: "push",
+        lines: ["diagnose sniffer packet {interface} '{filter}' 4 100 a"],
+        params: ["interface", "filter"],
+        hold: 30,
+        warn: "Captures up to 100 packets for 30 seconds. Use 'any' as interface and a BPF filter such as 'host 10.0.0.5 and port 443'.",
+      },
+      {
+        name: "IKE debug for peer",
+        kind: "push",
+        lines: ["diagnose debug reset", "diagnose vpn ike log-filter clear", "diagnose vpn ike log-filter rem-addr4 {peer_ip}", "diagnose debug application ike -1", "diagnose debug console timestamp enable", "diagnose debug enable"],
+        params: ["peer_ip"],
+        hold: 60,
+        stop: ["diagnose debug disable", "diagnose debug reset"],
+      },
+      {
+        name: "Authentication debug (fnbamd)",
+        kind: "push",
+        lines: ["diagnose debug reset", "diagnose debug application fnbamd -1", "diagnose debug console timestamp enable", "diagnose debug enable"],
+        hold: 60,
+        stop: ["diagnose debug disable", "diagnose debug reset"],
+      },
+      {
+        name: "DHCP server debug",
+        kind: "push",
+        lines: ["diagnose debug reset", "diagnose debug application dhcps -1", "diagnose debug console timestamp enable", "diagnose debug enable"],
+        hold: 60,
+        stop: ["diagnose debug disable", "diagnose debug reset"],
+      },
+      {
+        name: "FortiSwitch controller debug",
+        kind: "push",
+        lines: ["diagnose debug reset", "diagnose debug application flcfgd -1", "diagnose debug console timestamp enable", "diagnose debug enable"],
+        hold: 60,
+        stop: ["diagnose debug disable", "diagnose debug reset"],
+      },
+      {
+        name: "CAPWAP (FortiAP) debug",
+        kind: "push",
+        lines: ["diagnose debug reset", "diagnose wireless-controller wlac -c wtp", "diagnose debug application cw_acd 0x7ff", "diagnose debug console timestamp enable", "diagnose debug enable"],
+        hold: 60,
+        stop: ["diagnose debug disable", "diagnose debug reset"],
+      },
+      { name: "Stop all debug", kind: "push", lines: ["diagnose debug disable", "diagnose debug reset"] },
+    ],
+  },
+  {
+    group: "VPN",
+    items: [
+      { name: "IPsec summary", kind: "read", lines: ["get vpn ipsec tunnel summary"] },
+      { name: "IPsec tunnel details", kind: "read", lines: ["diagnose vpn tunnel list"] },
+      { name: "IKE gateways", kind: "read", lines: ["diagnose vpn ike gateway list"] },
+      { name: "IKE status", kind: "read", lines: ["diagnose vpn ike status"] },
+    ],
+  },
+  {
+    group: "FortiSwitch",
+    items: [
+      { name: "Connection status", kind: "read", lines: ["execute switch-controller get-conn-status"] },
+      { name: "Physical links", kind: "read", lines: ["execute switch-controller get-physical-conn standard {fortilink}"], params: ["fortilink"] },
+      { name: "LLDP neighbours", kind: "read", lines: ["diagnose switch-controller switch-info lldp neighbors-summary {switch}"], params: ["switch"] },
+      { name: "MAC table", kind: "read", lines: ["diagnose switch-controller switch-info mac-table {switch}"], params: ["switch"] },
+      { name: "Port statistics", kind: "read", lines: ["diagnose switch-controller switch-info port-stats {switch} {port}"], params: ["switch", "port"] },
+      { name: "PoE status", kind: "read", lines: ["diagnose switch-controller switch-info poe {switch}"], params: ["switch"] },
+      { name: "802.1X status", kind: "read", lines: ["diagnose switch-controller switch-info 802.1X {switch}"], params: ["switch"] },
+      { name: "MAC cache", kind: "read", lines: ["diagnose switch-controller mac-cache show"] },
+    ],
+  },
+  {
+    group: "Wi-Fi",
+    items: [
+      { name: "FortiAP status", kind: "read", lines: ["diagnose wireless-controller wlac -c wtp"] },
+      { name: "AP summary", kind: "read", lines: ["get wireless-controller wtp-status"] },
+      { name: "Wi-Fi clients", kind: "read", lines: ["diagnose wireless-controller wlac -d sta"] },
     ],
   },
 ];
+
+const fill = (l: string, p: Record<string, string>) => l.replace(/\{(\w+)\}/g, (_, k) => p[k] ?? `{${k}}`);
+const missing = (c: Cmd, p: Record<string, string>) => (c.params ?? []).filter((k) => !(p[k] ?? "").trim());
+// Parameter values are pasted into CLI lines: allow only plain tokens.
+const safeParam = (v: string) => /^[\w.:/\- ]*$/.test(v) && !v.includes("'") && !v.includes('"');
 
 const PLAYBOOKS: { title: string; steps: { text: string; cmd?: string }[] }[] = [
   {
@@ -85,19 +201,28 @@ const PLAYBOOKS: { title: string; steps: { text: string; cmd?: string }[] }[] = 
   },
 ];
 
-export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: string; onStage: (lines: string[], reason: string) => void }) {
+export function Troubleshoot({ v, label }: { v: SnapshotView; label: string }) {
+  const c = useChanges();
   const [cmd, setCmd] = useState("get system status");
   const [cls, setCls] = useState<CliClass | null>(null);
   const [out, setOut] = useState<{ cmd: string; text: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [ping, setPing] = useState("");
+  const [params, setParams] = useState<Record<string, string>>({ interface: "any", proto: "6", sport: "12345" });
+  const [pick, setPick] = useState<Cmd | null>(null);
+  const [lib, setLib] = useState("");
   const [flow, setFlow] = useState({ src: "", dst: "", port: "", proto: "6" });
   const ask = useTrust();
+  const s = v.snapshot;
 
   useEffect(() => {
     api.cliClassify(cmd).then(setCls).catch(() => setCls(null));
   }, [cmd]);
+
+  const fortilinks = useMemo(() => s.interfaces.filter((i) => i.fortilink).map((i) => i.name), [s.interfaces]);
+  useEffect(() => {
+    setParams((p) => ({ fortilink: fortilinks[0] ?? "fortilink", switch: s.switches[0]?.id ?? "", ...p }));
+  }, [fortilinks, s.switches]);
 
   if (!v.device_id) {
     return (
@@ -109,14 +234,14 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
   }
   const deviceId = v.device_id;
 
-  async function run(c: string) {
+  async function run(line: string) {
     setBusy(true);
     setError(null);
     try {
       for (let i = 0; i < 3; i++) {
-        const o = await net.cliRead(deviceId, c);
+        const o = await net.cliRead(deviceId, line);
         if (o.status === "ok") {
-          setOut((p) => [{ cmd: c, text: o.output }, ...p].slice(0, 20));
+          setOut((p) => [{ cmd: line, text: o.output }, ...p].slice(0, 20));
           break;
         }
         if (o.status === "failed") {
@@ -124,7 +249,8 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
           break;
         }
         if (o.status === "needs_confirmation") {
-          onStage([c], "Troubleshooting command that is not on the read-only list");
+          if (c.armed) c.push([adhoc(deviceId, label, `Troubleshoot: ${line}`, [line])]);
+          else setError(`"${line}" is not on the read-only list (${o.why}). Enable write mode to push it.`);
           break;
         }
         if (!(await ask(deviceId, label, o))) break;
@@ -136,6 +262,27 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
     }
   }
 
+  function runCmd(x: Cmd) {
+    const m = missing(x, params);
+    if (m.length) {
+      setPick(x);
+      return;
+    }
+    if ((x.params ?? []).some((k) => !safeParam(params[k] ?? "") && k !== "filter")) {
+      setError("Parameters may contain letters, digits, dots, colons, slashes, dashes and spaces only.");
+      return;
+    }
+    if (x.params?.includes("filter") && /['"\;|]/.test(params.filter ?? "")) {
+      setError("The sniffer filter can't contain quotes, backslashes, ';' or '|'.");
+      return;
+    }
+    const lines = x.lines.map((l) => fill(l, params));
+    if (x.kind === "read") {
+      setCmd(lines[0]);
+      run(lines[0]);
+    } else c.push([adhoc(deviceId, label, `Troubleshoot: ${x.name}`, lines, x.hold ?? 0)]);
+  }
+
   const flowCmds = [
     "diagnose debug reset",
     "diagnose debug flow filter clear",
@@ -145,33 +292,75 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
     `diagnose debug flow filter proto ${flow.proto}`,
     "diagnose debug flow show function-name enable",
     "diagnose debug console timestamp enable",
-    "diagnose debug flow trace start 20",
+    "diagnose debug flow trace start 50",
     "diagnose debug enable",
   ];
+  const flowOk = [flow.src, flow.dst, flow.port].every(safeParam) && (flow.src || flow.dst);
+  const ll = lib.toLowerCase();
 
   return (
     <div className="page">
       <h1>Troubleshoot</h1>
-      <p className="muted">Read-only commands run directly over SSH. Anything else opens the confirmation pop-up first.</p>
+      <p className="muted">
+        Read-only commands run at once over SSH. Commands that change debug or session state are marked <span className="tag tag-bad">push</span> and only run in write
+        mode, after the pop-up with the exact lines.
+      </p>
       <div className="split-r">
         <div>
           <div className="card">
             <div className="row">
               <input className="mono grow" value={cmd} onChange={(e) => setCmd(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run(cmd)} spellCheck={false} />
-              {cls && <span className={`tag ${cls.class === "read" ? "tag-ok" : "tag-bad"}`} title={cls.class === "write" ? cls.why : ""}>{cls.class === "read" ? "read-only" : "needs confirmation"}</span>}
-              <button className="btn btn-primary" disabled={busy || !cmd.trim()} onClick={() => run(cmd)}>
-                {busy ? "Running…" : "Run"}
+              {cls && (
+                <span className={`tag ${cls.class === "read" ? "tag-ok" : "tag-bad"}`} title={cls.class === "write" ? cls.why : ""}>
+                  {cls.class === "read" ? "read-only" : "push"}
+                </span>
+              )}
+              <button className="btn btn-primary" disabled={busy || !cmd.trim() || (cls?.class === "write" && !c.armed)} onClick={() => run(cmd)}>
+                {busy ? "Running…" : cls?.class === "write" ? "Push…" : "Run"}
               </button>
             </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <input placeholder="Ping / traceroute target" value={ping} onChange={(e) => setPing(e.target.value)} />
-              <button className="btn btn-small" disabled={!ping || busy} onClick={() => run(`execute ping ${ping}`)}>
-                Ping
-              </button>
-              <button className="btn btn-small" disabled={!ping || busy} onClick={() => run(`execute traceroute ${ping}`)}>
-                Traceroute
-              </button>
-            </div>
+            {pick && (
+              <div className="param-box">
+                <div className="small">
+                  <b>{pick.name}</b> needs:
+                </div>
+                <div className="row">
+                  {(pick.params ?? []).map((k) => (
+                    <label key={k} className="field">
+                      <span>{k.replace("_", " ")}</span>
+                      {k === "switch" ? (
+                        <select value={params[k] ?? ""} onChange={(e) => setParams({ ...params, [k]: e.target.value })}>
+                          {s.switches.map((w) => (
+                            <option key={w.id}>{w.id}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input value={params[k] ?? ""} onChange={(e) => setParams({ ...params, [k]: e.target.value })} />
+                      )}
+                    </label>
+                  ))}
+                </div>
+                <pre className="payload small">{pick.lines.map((l) => fill(l, params)).join("\n")}</pre>
+                {pick.warn && <div className="callout callout-warn small">{pick.warn}</div>}
+                <div className="row">
+                  <button className="btn btn-small" onClick={() => setPick(null)}>
+                    Close
+                  </button>
+                  <button
+                    className={`btn btn-small ${pick.kind === "push" ? "btn-danger" : "btn-primary"}`}
+                    disabled={busy || missing(pick, params).length > 0 || (pick.kind === "push" && !c.armed)}
+                    onClick={() => runCmd(pick)}
+                  >
+                    {pick.kind === "push" ? "Push…" : "Run"}
+                  </button>
+                  {pick.stop && c.armed && (
+                    <button className="btn btn-small" onClick={() => c.push([adhoc(deviceId, label, "Stop debug", pick.stop!)])}>
+                      Stop debug…
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {error && <div className="callout callout-error">{error}</div>}
           </div>
           {out.map((o, i) => (
@@ -188,19 +377,34 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
         </div>
         <div className="side">
           <div className="card">
-            <h2>Quick commands</h2>
-            {PRESETS.map((g) => (
-              <div key={g.group} className="preset-group">
-                <div className="small muted">{g.group}</div>
-                <div className="row">
-                  {g.items.map(([n, c]) => (
-                    <button key={c} className="btn btn-small" title={c} disabled={busy} onClick={() => { setCmd(c); run(c); }}>
-                      {n}
-                    </button>
-                  ))}
+            <div className="row">
+              <h2 className="grow">Commands</h2>
+              <input placeholder="Find…" value={lib} onChange={(e) => setLib(e.target.value)} style={{ width: 120 }} />
+            </div>
+            {LIB.map((g) => {
+              const items = g.items.filter((x) => !ll || x.name.toLowerCase().includes(ll) || x.lines.join(" ").includes(ll));
+              if (!items.length) return null;
+              return (
+                <div key={g.group} className="preset-group">
+                  <div className="small muted">{g.group}</div>
+                  <div className="row wrap">
+                    {items.map((x) => (
+                      <button
+                        key={x.name}
+                        className={`btn btn-small ${x.kind === "push" ? "btn-push" : ""}`}
+                        title={`${x.lines.join("\n")}${x.kind === "push" ? "\n\nChanges debug/session state: needs write mode and confirmation." : ""}`}
+                        disabled={busy || (x.kind === "push" && !c.armed)}
+                        onClick={() => (x.params?.length || x.warn ? setPick(x) : runCmd(x))}
+                      >
+                        {x.name}
+                        {x.kind === "push" && " ⚑"}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
+            {!c.armed && <p className="small muted">⚑ commands need write mode.</p>}
           </div>
           <div className="card">
             <h2>Playbooks</h2>
@@ -208,12 +412,12 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
               <details key={p.title}>
                 <summary>{p.title}</summary>
                 <ol>
-                  {p.steps.map((s, i) => (
+                  {p.steps.map((st, i) => (
                     <li key={i}>
-                      {s.text}
-                      {s.cmd && (
-                        <button className="link mono small" onClick={() => { setCmd(s.cmd!); run(s.cmd!); }}>
-                          {s.cmd}
+                      {st.text}
+                      {st.cmd && (
+                        <button className="link mono small" onClick={() => { setCmd(st.cmd!); run(st.cmd!); }}>
+                          {st.cmd}
                         </button>
                       )}
                     </li>
@@ -223,8 +427,8 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
             ))}
           </div>
           <div className="card">
-            <h2>Debug flow builder</h2>
-            <p className="small muted">Shows why traffic is allowed or dropped. Debug commands change the FortiGate's debug state, so they go through the confirmation pop-up.</p>
+            <h2>Debug flow</h2>
+            <p className="small muted">Shows why traffic is allowed or dropped. The session stays open 30 seconds to capture the trace; retry the traffic meanwhile.</p>
             <div className="grid2">
               <input placeholder="Source IP" value={flow.src} onChange={(e) => setFlow({ ...flow, src: e.target.value })} />
               <input placeholder="Destination IP" value={flow.dst} onChange={(e) => setFlow({ ...flow, dst: e.target.value })} />
@@ -240,12 +444,18 @@ export function Troubleshoot({ v, label, onStage }: { v: SnapshotView; label: st
               <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(flowCmds.join("\n") + "\n")}>
                 Copy
               </button>
-              <button className="btn btn-small btn-primary" disabled={!flow.src && !flow.dst} onClick={() => onStage(flowCmds, "Debug flow")}>
-                Review and send…
-              </button>
-              <button className="btn btn-small" onClick={() => onStage(["diagnose debug disable", "diagnose debug reset"], "Stop debug")}>
-                Stop debug…
-              </button>
+              {c.armed ? (
+                <>
+                  <button className="btn btn-small btn-danger" disabled={!flowOk} onClick={() => c.push([adhoc(deviceId, label, "Debug flow", [...flowCmds], 30)])}>
+                    Push…
+                  </button>
+                  <button className="btn btn-small" onClick={() => c.push([adhoc(deviceId, label, "Stop debug", ["diagnose debug disable", "diagnose debug reset"])])}>
+                    Stop debug…
+                  </button>
+                </>
+              ) : (
+                <span className="small muted">Enable write mode to push.</span>
+              )}
             </div>
           </div>
         </div>

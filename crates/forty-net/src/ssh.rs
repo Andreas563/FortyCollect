@@ -479,9 +479,12 @@ async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, comman
                 if !tail.ends_with(' ') {
                     continue;
                 }
-                let text = clean_paging(&String::from_utf8_lossy(&buf));
-                let last = text.rsplit('\n').next().unwrap_or("");
+                // Only the tail is checked for the prompt: cleaning the whole
+                // buffer after every page was quadratic on big configurations.
+                let t = clean_paging(&String::from_utf8_lossy(&buf[buf.len().saturating_sub(1024)..]));
+                let last = t.rsplit('\n').next().unwrap_or("");
                 if is_prompt_line(last, host) {
+                    let text = clean_paging(&String::from_utf8_lossy(&buf));
                     return Ok(cut_output(&text, command));
                 }
             }

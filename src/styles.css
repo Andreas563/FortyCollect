@@ -390,3 +390,12 @@ input.stree-filter { margin: 0 0 6px; }
 .group-item:hover { background: var(--panel-2); }
 .group-item.sel { background: rgba(229, 53, 43, 0.15); }
 .drawer { position: fixed; top: 60px; right: 0; bottom: 0; width: 360px; background: var(--panel); border-left: 1px solid var(--line); padding: 16px; overflow: auto; z-index: 15; box-shadow: -8px 0 24px rgba(0,0,0,0.3); }
+/* Context menu */
+.ctx-menu { position: fixed; z-index: 50; min-width: 220px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); }
+.ctx-title { font-size: 11px; color: var(--muted); padding: 4px 10px 6px; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.ctx-item { display: block; width: 100%; text-align: left; background: none; border: 0; color: inherit; padding: 6px 10px; border-radius: 4px; font: inherit; font-size: 13px; cursor: pointer; }
+.ctx-item:hover:not(:disabled) { background: rgba(255,255,255,0.07); }
+.ctx-item:disabled { opacity: 0.45; cursor: default; }
+.ctx-danger { color: #ff8a80; }
+.ctx-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+.stree-site { cursor: context-menu; }

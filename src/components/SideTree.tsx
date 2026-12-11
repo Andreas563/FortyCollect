@@ -3,7 +3,8 @@
 // are listed right under it.
 
 import { ReactNode, useEffect, useState } from "react";
-import { CustomerSummary, DeviceSummary, SnapshotListItem } from "../api";
+import { CustomerSummary, DeviceSummary, SiteSummary, SnapshotListItem } from "../api";
+import { ContextMenu, MenuState } from "./ContextMenu";
 
 export type ConnState = Record<string, { busy?: boolean; error?: string }>;
 
@@ -27,9 +28,68 @@ interface Props {
   onOpenFile: () => void;
   /** Rendered under the open FortiGate or file (its views). */
   deviceNav: ReactNode;
+  onDelete: (kind: "customer" | "site" | "device", id: string, name: string, detail: string) => void;
+  onDiagnose: (d: DeviceSummary, label: string) => void;
+  onApiSetup: (d: DeviceSummary, label: string) => void;
+  onAddSite: (c: CustomerSummary) => void;
+  onAddDeviceToSite: (siteId: string) => void;
+  onCloseFile: (snapshotId: string) => void;
 }
 
-export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, onManage, onAddCustomer, onAddDevice, onOpenFile, deviceNav }: Props) {
+export function SideTree(props: Props) {
+  const { data, snapshots, activeId, conn, onConnect, onOpen, onManage, onAddCustomer, onAddDevice, onOpenFile, deviceNav } = props;
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const at = (e: React.MouseEvent, title: string, items: MenuState["items"]) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMenu({ x: e.clientX, y: e.clientY, title, items });
+  };
+
+  const customerMenu = (e: React.MouseEvent, c: CustomerSummary) => {
+    const n = c.sites.reduce((k, s) => k + s.devices.length, 0);
+    at(e, c.name, [
+      { label: open[c.id] ? "Collapse" : "Expand", onClick: () => setOpen((o) => ({ ...o, [c.id]: !o[c.id] })) },
+      { label: `Connect all (${n})`, disabled: n === 0, onClick: () => c.sites.forEach((s) => s.devices.forEach((d) => onConnect(d, `${c.name} / ${s.name} / ${d.name}`))) },
+      { sep: true, label: "" },
+      { label: "Add FortiGate…", onClick: () => onAddDevice(c) },
+      { label: "Add site…", onClick: () => props.onAddSite(c) },
+      { label: "Edit customer and sites…", onClick: () => onManage({ kind: "customer", id: c.id }) },
+      { sep: true, label: "" },
+      ...c.sites.map((s) => ({
+        label: `Delete site “${s.name}”…`,
+        danger: true,
+        onClick: () => props.onDelete("site", s.id, s.name, `${s.devices.length} FortiGate(s) with their stored credentials and saved revisions`),
+      })),
+      { label: "Delete customer…", danger: true, onClick: () => props.onDelete("customer", c.id, c.name, `${c.sites.length} site(s) and ${n} FortiGate(s) with their stored credentials and saved revisions`) },
+    ]);
+  };
+
+  const siteMenu = (e: React.MouseEvent, c: CustomerSummary, s: SiteSummary) =>
+    at(e, `${c.name} / ${s.name}`, [
+      { label: "Add FortiGate here…", onClick: () => props.onAddDeviceToSite(s.id) },
+      { label: "Edit site…", onClick: () => onManage({ kind: "site", id: s.id, customerId: c.id }) },
+      { sep: true, label: "" },
+      { label: "Delete site…", danger: true, onClick: () => props.onDelete("site", s.id, s.name, `${s.devices.length} FortiGate(s) with their stored credentials and saved revisions`) },
+    ]);
+
+  const deviceMenu = (e: React.MouseEvent, c: CustomerSummary, s: SiteSummary, d: DeviceSummary) => {
+    const snap = snapByDevice.get(d.id);
+    const label = `${c.name} / ${s.name} / ${d.name}`;
+    const hasSsh = !!d.ssh_username && (d.has_ssh_password || d.has_ssh_key);
+    at(e, label, [
+      ...(snap ? [{ label: "Open", onClick: () => onOpen(snap.id) }] : []),
+      { label: snap ? "Refresh (read-only)" : "Connect (read-only)", disabled: conn[d.id]?.busy, onClick: () => onConnect(d, label) },
+      { label: "Test connection…", onClick: () => props.onDiagnose(d, label) },
+      { label: d.has_api_token ? "Create a new API key over SSH…" : "Set up REST API user over SSH…", disabled: !hasSsh, onClick: () => props.onApiSetup(d, label) },
+      { sep: true, label: "" },
+      { label: "Copy address", onClick: () => navigator.clipboard.writeText(d.host) },
+      { label: "Copy SSH command", onClick: () => navigator.clipboard.writeText(`ssh ${d.ssh_username ?? "admin"}@${d.host}${d.ssh_port !== 22 ? ` -p ${d.ssh_port}` : ""}`) },
+      { label: "Edit address and credentials…", onClick: () => onManage({ kind: "device", id: d.id, siteId: s.id }) },
+      { sep: true, label: "" },
+      { label: "Delete FortiGate…", danger: true, onClick: () => props.onDelete("device", d.id, d.name, "its stored credentials and saved configuration revisions") },
+    ]);
+  };
+
   const [open, setOpen] = useState<Record<string, boolean>>(() => {
     try {
       return JSON.parse(localStorage.getItem("tree-open") || "{}");
@@ -96,7 +156,7 @@ export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, o
         return (
           <div key={c.id} className="stree-customer">
             <div className="stree-row">
-              <button className="stree-cust" onClick={() => setOpen((o) => ({ ...o, [c.id]: !o[c.id] }))}>
+              <button className="stree-cust" onClick={() => setOpen((o) => ({ ...o, [c.id]: !o[c.id] }))} onContextMenu={(e) => customerMenu(e, c)}>
                 <span className="caret">{isOpen ? "▾" : "▸"}</span>
                 <span className="grow ellipsis">{c.name}</span>
                 <span className="muted small">{devs.length}</span>
@@ -112,7 +172,11 @@ export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, o
                   if (list.length === 0 && !multiSite) return null;
                   return (
                     <div key={s.id}>
-                      {multiSite && <div className="stree-site">{s.name}</div>}
+                      {multiSite && (
+                        <div className="stree-site" onContextMenu={(e) => siteMenu(e, c, s)}>
+                          {s.name}
+                        </div>
+                      )}
                       {list.map(({ d }) => {
                         const snap = snapByDevice.get(d.id);
                         const st = conn[d.id] ?? {};
@@ -120,7 +184,7 @@ export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, o
                         const isActive = !!snap && snap.id === activeId;
                         return (
                           <div key={d.id}>
-                            <div className={`stree-row stree-dev ${isActive ? "active" : ""}`}>
+                            <div className={`stree-row stree-dev ${isActive ? "active" : ""}`} onContextMenu={(e) => deviceMenu(e, c, s, d)}>
                               <button className="stree-devbtn" onClick={() => (snap ? onOpen(snap.id) : onConnect(d, label))} title={st.error ?? `${d.host}${snap ? "" : " · click to connect"}`}>
                                 <span className={`dot ${st.busy ? "dot-busy" : st.error ? "dot-danger" : snap ? (snap.high > 0 ? "dot-warn" : "dot-ok") : "dot-off"}`} />
                                 <span className="grow ellipsis">{d.name}</span>
@@ -157,7 +221,10 @@ export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, o
       </div>
       {files.map((f) => (
         <div key={f.id}>
-          <div className={`stree-row stree-dev ${f.id === activeId ? "active" : ""}`}>
+          <div
+            className={`stree-row stree-dev ${f.id === activeId ? "active" : ""}`}
+            onContextMenu={(e) => at(e, f.hostname, [{ label: "Open", onClick: () => onOpen(f.id) }, { label: "Close file", onClick: () => props.onCloseFile(f.id) }])}
+          >
             <button className="stree-devbtn" onClick={() => onOpen(f.id)} title={f.label}>
               <span className="dot dot-file" />
               <span className="grow ellipsis">{f.hostname}</span>
@@ -167,6 +234,8 @@ export function SideTree({ data, snapshots, activeId, conn, onConnect, onOpen, o
         </div>
       ))}
       {files.length === 0 && <div className="muted small stree-hint">Open a backup (.conf) to analyse it offline.</div>}
+      <div className="muted small stree-hint">Tip: right-click a customer, site or FortiGate for more actions.</div>
+      {menu && <ContextMenu m={menu} onClose={() => setMenu(null)} />}
     </div>
   );
 }

@@ -412,6 +412,12 @@ impl Vault {
         self.save()
     }
 
+    /// Correct the HTTPS admin port (learned from the device's `admin-sport`).
+    pub fn set_api_port(&mut self, id: Uuid, port: u16) -> Result<()> {
+        self.device_mut(id)?.api_port = port;
+        self.save()
+    }
+
     pub fn delete_device(&mut self, id: Uuid) -> Result<()> {
         for c in &mut self.data.customers {
             for s in &mut c.sites {

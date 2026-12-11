@@ -80,6 +80,8 @@ function Shell() {
   const onArmReq = useCallback(() => setArming(true), []);
   const [conn, setConn] = useState<ConnState>({});
   const [manage, setManage] = useState<ManageSel>({ kind: "none" });
+  const [dlg, setDlg] = useState<{ title: string; text: string; danger?: boolean; input?: string; ok: string; onOk: (v: string) => Promise<void> | void } | null>(null);
+  const [diag, setDiag] = useState<{ label: string; text: string | null } | null>(null);
   const [apiSetup, setApiSetup] = useState<{ staged: StagedWrite; d: DeviceSummary; label: string } | null>(null);
   const collect = useCollect();
 
@@ -247,6 +249,69 @@ function Shell() {
             onAddCustomer={addCustomer}
             onAddDevice={addDevice}
             onOpenFile={openFile}
+            onDelete={(kind, id, name, detail) =>
+              setDlg({
+                title: `Delete ${kind === "device" ? "FortiGate" : kind} “${name}”?`,
+                text: `This removes ${detail} from this PC. Nothing is changed on any FortiGate. This cannot be undone.`,
+                danger: true,
+                ok: "Delete",
+                onOk: async () => {
+                  if (kind === "customer") await api.customerDelete(id);
+                  else if (kind === "site") await api.siteDelete(id);
+                  else await api.deviceDelete(id);
+                  const list = await net.snapshotList();
+                  if (kind === "device") {
+                    await net.snapshotRemove(id).catch(() => undefined);
+                    if (active?.device_id === id) {
+                      setActive(null);
+                      setView("fleet");
+                    }
+                  }
+                  setManage({ kind: "none" });
+                  await reload();
+                  setSnapshots(list.filter((x) => x.device_id !== id));
+                  setToast(`Deleted ${name}.`);
+                },
+              })
+            }
+            onDiagnose={(d, label) => {
+              setDiag({ label, text: null });
+              net
+                .deviceDiagnose(d.id)
+                .then((text) => setDiag({ label, text }))
+                .catch((e) => setDiag({ label, text: errText(e) }));
+            }}
+            onApiSetup={(d, label) =>
+              net
+                .apiSetupStage(d.id)
+                .then((staged) => setApiSetup({ staged, d, label }))
+                .catch((e) => setToast(errText(e)))
+            }
+            onAddSite={(c) =>
+              setDlg({
+                title: `Add a site to ${c.name}`,
+                text: "Site name",
+                input: "",
+                ok: "Add site",
+                onOk: async (v) => {
+                  if (!v.trim()) return;
+                  await api.siteAdd(c.id, v.trim());
+                  await reload();
+                },
+              })
+            }
+            onAddDeviceToSite={(siteId) => {
+              setManage({ kind: "new-device", siteId });
+              setView("inventory");
+            }}
+            onCloseFile={(id) => {
+              net.snapshotRemove(id).catch(() => undefined);
+              setSnapshots((l) => l.filter((x) => x.id !== id));
+              if (active?.id === id) {
+                setActive(null);
+                setView("fleet");
+              }
+            }}
             deviceNav={DEVICE_VIEWS.map(([k, l]) => (
               <button key={k} className={view === k ? "active" : ""} onClick={() => setView(k)}>
                 {l}
@@ -324,6 +389,28 @@ function Shell() {
           }}
         />
       )}
+      {dlg && <Dialog d={dlg} onClose={() => setDlg(null)} />}
+      {diag && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal modal-wide">
+            <header>
+              <h2 className="grow">Connection test · {diag.label}</h2>
+              {diag.text && (
+                <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(diag.text!)}>
+                  Copy
+                </button>
+              )}
+            </header>
+            {diag.text == null ? <p className="muted">Testing DNS, SSH and the REST API (read-only)…</p> : <pre className="payload output">{diag.text}</pre>}
+            <p className="muted small">Passwords and API keys are never included. Copy this report if you need help.</p>
+            <footer>
+              <button className="btn" onClick={() => setDiag(null)} autoFocus>
+                Close
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
       {apiSetup && (
         <ApiSetupModal
           staged={apiSetup.staged}
@@ -376,5 +463,49 @@ function Shell() {
       )}
     </div>
     </ChangesProvider>
+  );
+}
+
+function Dialog({ d, onClose }: { d: { title: string; text: string; danger?: boolean; input?: string; ok: string; onOk: (v: string) => Promise<void> | void }; onClose: () => void }) {
+  const [v, setV] = useState(d.input ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  async function ok() {
+    setBusy(true);
+    setErr(null);
+    try {
+      await d.onOk(v);
+      onClose();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true">
+      <div className={`modal ${d.danger ? "modal-danger" : ""}`}>
+        <header>
+          <h2>{d.title}</h2>
+        </header>
+        {d.input !== undefined ? (
+          <label>
+            <span className="muted small">{d.text}</span>
+            <input autoFocus value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => e.key === "Enter" && ok()} />
+          </label>
+        ) : (
+          <p>{d.text}</p>
+        )}
+        {err && <div className="callout callout-error">{err}</div>}
+        <footer>
+          <button className="btn" onClick={onClose} disabled={busy} autoFocus={d.input === undefined}>
+            Cancel
+          </button>
+          <button className={`btn ${d.danger ? "btn-danger" : "btn-primary"}`} onClick={ok} disabled={busy}>
+            {busy ? "…" : d.ok}
+          </button>
+        </footer>
+      </div>
+    </div>
   );
 }

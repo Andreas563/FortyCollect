@@ -16,7 +16,7 @@ async fn main() {
                 }
             }
             println!("blocked: {:?}", s.read("execute reboot").await.err());
-            let lines: Vec<String> = ["config system api-user", "edit \"fortycollect\"", "set accprofile \"super_admin_readonly\"", "next", "end", "execute api-user generate-key fortycollect"].map(String::from).to_vec();
+            let lines: Vec<String> = ["config system api-user", "edit \"fortycollect\"", "set accprofile \"fortycollect_ro\"", "next", "end", "execute api-user generate-key fortycollect"].map(String::from).to_vec();
             let pw = a.get(4).map(|s| s.as_str());
             println!("interactive: {}", s.run_interactive(&lines, pw).await.unwrap_or_else(|e| e.to_string()));
             s.close().await;

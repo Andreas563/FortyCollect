@@ -136,9 +136,60 @@ impl SshSession {
         out
     }
 
+    /// Diagnostics: log in to the console, describe the banner and prompt,
+    /// then run `get system status`. Returns a human-readable transcript.
+    pub async fn probe(&self) -> String {
+        let mut log = Vec::new();
+        let mut ch = match self.handle.channel_open_session().await {
+            Ok(c) => c,
+            Err(e) => return format!("open session channel: FAILED {e}"),
+        };
+        if let Err(e) = ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await {
+            log.push(format!("request pty: FAILED {e}"));
+        }
+        if let Err(e) = ch.request_shell(true).await {
+            log.push(format!("request shell: FAILED {e}"));
+            return log.join("\n");
+        }
+        let started = std::time::Instant::now();
+        match wait_ready(&mut ch).await {
+            Ok(g) => {
+                let banner = g.to_ascii_lowercase().contains(BANNER_PROMPT);
+                log.push(format!("login console ready after {:.1} s; post-login banner: {}", started.elapsed().as_secs_f32(), if banner { "yes, answered 'a'" } else { "no" }));
+                let clean = clean_paging(&g);
+                let last = clean.trim_end().rsplit('\n').next().unwrap_or("").to_string();
+                log.push(format!("last line seen: {last:?}"));
+                match prompt_host(&g) {
+                    Some(h) => {
+                        log.push(format!("prompt host: {h}"));
+                        let t = std::time::Instant::now();
+                        match run_in_console(&mut ch, &h, "get system status").await {
+                            Ok(o) => {
+                                log.push(format!("get system status: OK in {:.1} s, {} lines", t.elapsed().as_secs_f32(), o.lines().count()));
+                                for l in o.lines().filter(|l| l.starts_with("Version") || l.starts_with("Hostname") || l.starts_with("Virtual domain") || l.starts_with("Operation Mode")).take(6) {
+                                    log.push(format!("    {l}"));
+                                }
+                            }
+                            Err(e) => log.push(format!("get system status: FAILED {e}")),
+                        }
+                    }
+                    None => {
+                        log.push("prompt: NOT RECOGNISED (expected a line ending in '#'). Raw tail (escaped):".into());
+                        let raw: String = g.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+                        log.push(format!("    {}", raw.escape_debug()));
+                    }
+                }
+            }
+            Err(e) => log.push(format!("waiting for the prompt: FAILED {e}")),
+        }
+        let _ = ch.data(&b"exit\n"[..]).await;
+        let _ = ch.close().await;
+        log.join("\n")
+    }
+
     async fn open_console(&self) -> Result<(russh::Channel<client::Msg>, String), NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.request_pty(false, "vt100", 512, 50, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
         let greeting = wait_ready(&mut ch).await?;
         let host = prompt_host(&greeting).ok_or_else(|| NetError::Other(format!("no FortiOS prompt after login: {}", greeting.trim())))?;
@@ -148,6 +199,7 @@ impl SshSession {
     /// Run a released write script in an interactive shell.
     pub async fn run_script(&self, lines: &[String], hold_secs: u32) -> Result<String, NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
         // Get past a post-login banner ("Press 'a' to accept") before typing,
         // otherwise the first character of the script answers the banner.
@@ -161,7 +213,7 @@ impl SshSession {
         if hold_secs == 0 {
             script.push_str("exit\n");
             ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-            return collect(&mut ch, Duration::from_secs(180)).await.map(|o| greeting + &o);
+            return collect(&mut ch, Duration::from_secs(180)).await.map(|o| greeting + &strip_ansi(&o));
         }
         // Keep the console open to capture debug output, then leave.
         ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
@@ -193,6 +245,7 @@ impl SshSession {
     /// password is never echoed by FortiOS and never appears in the output.
     pub async fn run_interactive(&self, lines: &[String], admin_password: Option<&str>) -> Result<String, NetError> {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
+        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
         let greeting = wait_ready(&mut ch).await?;
         let mut out = strip_banner(&greeting);
@@ -273,7 +326,7 @@ async fn wait_ready(ch: &mut russh::Channel<client::Msg>) -> Result<String, NetE
                     answered = true;
                     continue;
                 }
-                let text = String::from_utf8_lossy(&out);
+                let text = clean_paging(&String::from_utf8_lossy(&out));
                 let last = text.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
                 if (last.ends_with('#') || last.ends_with('$')) && last.len() < 200 && (!has_banner_prompt(&out) || answered) {
                     break;
@@ -304,9 +357,54 @@ fn is_prompt_line(line: &str, host: &str) -> bool {
     l.starts_with(host) && (l.ends_with('#') || l.ends_with('$')) && l.len() < host.len() + 80
 }
 
+/// Remove terminal escape sequences (colours, cursor moves, title sets) that
+/// some FortiOS builds send to a vt100 console.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            if c == '\u{7}' || c == '\0' {
+                continue;
+            }
+            out.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('[') => {
+                it.next();
+                // CSI: parameters, then one final byte in @..~
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                it.next();
+                // OSC: up to BEL or ESC \
+                while let Some(d) = it.next() {
+                    if d == '\u{7}' {
+                        break;
+                    }
+                    if d == '\u{1b}' {
+                        it.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                it.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// Remove `--More--` paging prompts and the carriage-return erasing that follows.
 pub fn clean_paging(text: &str) -> String {
-    let t = text.replace("\r\n", "\n").replace("--More-- ", "").replace("--More--", "");
+    let t = strip_ansi(text).replace("\r\n", "\n").replace("--More-- ", "").replace("--More--", "");
     let mut out = String::with_capacity(t.len());
     let mut chars = t.chars().peekable();
     while let Some(c) = chars.next() {
@@ -343,7 +441,7 @@ async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, comman
                 if buf.len() > MAX_OUTPUT {
                     return Err(NetError::Other("command output too large".into()));
                 }
-                let tail = String::from_utf8_lossy(&buf[buf.len().saturating_sub(256)..]).to_string();
+                let tail = strip_ansi(&String::from_utf8_lossy(&buf[buf.len().saturating_sub(256)..]));
                 if tail.trim_end().ends_with("--More--") {
                     ch.data(&b" "[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
                     continue;
@@ -401,19 +499,19 @@ async fn read_until_prompt(ch: &mut russh::Channel<client::Msg>, limit: Duration
                 if out.len() > MAX_OUTPUT {
                     return Err(NetError::Other("command output too large".into()));
                 }
-                let text = String::from_utf8_lossy(&out);
+                let text = clean_paging(&String::from_utf8_lossy(&out));
                 let last = text.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
                 if is_password_prompt(&text) || ((last.ends_with('#') || last.ends_with('$')) && text.ends_with(' ')) {
                     break;
                 }
             }
             Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
-                return Ok((String::from_utf8_lossy(&out).replace("\r\n", "\n"), true));
+                return Ok((strip_ansi(&String::from_utf8_lossy(&out)).replace("\r\n", "\n"), true));
             }
             Ok(_) => {}
         }
     }
-    Ok((String::from_utf8_lossy(&out).replace("\r\n", "\n"), false))
+    Ok((strip_ansi(&String::from_utf8_lossy(&out)).replace("\r\n", "\n"), false))
 }
 
 async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<String, NetError> {
@@ -509,6 +607,7 @@ mod tests {
         assert_eq!(cut_output(&t, "show system dns"), "config system dns\n    set primary 1.1.1.1\n    set secondary 8.8.8.8\nend\n");
         assert_eq!(prompt_host("Welcome\r\n\r\nFGT-1 (root) # ").as_deref(), Some("FGT-1"));
         assert_eq!(prompt_host("FGT-1 # ").as_deref(), Some("FGT-1"));
+        assert_eq!(prompt_host("\u{1b}[?1h\u{1b}=\u{1b}[1;32mfgt-edge\u{1b}[0m # ").as_deref(), Some("fgt-edge"));
     }
 
     #[test]

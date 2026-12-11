@@ -104,7 +104,14 @@ fn customer_update(state: State<AppState>, id: Uuid, name: String, notes: String
 
 #[tauri::command]
 fn customer_delete(state: State<AppState>, id: Uuid) -> CmdResult<()> {
-    with_core(&state, |c| c.vault.delete_customer(id))
+    with_core(&state, |c| {
+        let devs: Vec<Uuid> = c.vault.summary().into_iter().filter(|x| x.id == id).flat_map(|x| x.sites).flat_map(|s| s.devices).map(|d| d.id).collect();
+        c.vault.delete_customer(id)?;
+        for d in devs {
+            c.revisions.delete_device(d)?;
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -119,7 +126,14 @@ fn site_update(state: State<AppState>, id: Uuid, name: String, notes: String) ->
 
 #[tauri::command]
 fn site_delete(state: State<AppState>, id: Uuid) -> CmdResult<()> {
-    with_core(&state, |c| c.vault.delete_site(id))
+    with_core(&state, |c| {
+        let devs: Vec<Uuid> = c.vault.summary().into_iter().flat_map(|x| x.sites).filter(|s| s.id == id).flat_map(|s| s.devices).map(|d| d.id).collect();
+        c.vault.delete_site(id)?;
+        for d in devs {
+            c.revisions.delete_device(d)?;
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -344,6 +358,7 @@ pub fn run() {
             net::api_setup_stage,
             net::api_setup_confirm,
             net::revisions_list,
+            net::device_diagnose,
             net::revision_diff,
             net::revision_text,
             net::snapshot_list,

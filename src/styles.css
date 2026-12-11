@@ -399,3 +399,15 @@ input.stree-filter { margin: 0 0 6px; }
 .ctx-danger { color: #ff8a80; }
 .ctx-sep { height: 1px; background: var(--line); margin: 4px 2px; }
 .stree-site { cursor: context-menu; }
+/* Connect progress */
+.connect-panel { position: fixed; left: 236px; bottom: 16px; z-index: 18; display: flex; flex-direction: column; gap: 8px; width: 460px; }
+.connect-card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+.connect-card .row { display: flex; align-items: center; gap: 8px; }
+.connect-steps { margin: 8px 0 0; padding-left: 18px; font-size: 12px; max-height: 160px; overflow: auto; }
+.connect-steps li { margin: 2px 0; color: var(--muted); }
+.connect-steps li.current { color: inherit; font-weight: 600; }
+.connect-steps li.bad { color: #ff8a80; }
+.progress-bar { height: 3px; background: var(--panel-2); border-radius: 2px; overflow: hidden; margin-top: 8px; }
+.progress-bar div { height: 100%; width: 35%; background: var(--red, #e5352b); animation: pb 1.4s ease-in-out infinite; }
+@keyframes pb { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+.stree-step { font-size: 11px; color: var(--muted); padding: 0 8px 4px 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

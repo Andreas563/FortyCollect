@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, AppInfo, CustomerSummary, DeviceSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
 import { AuditView } from "./components/AuditView";
 import { BestPractice } from "./components/BestPractice";
@@ -9,7 +10,7 @@ import { Policies } from "./components/Policies";
 import { Revisions } from "./components/Revisions";
 import { SwitchPorts } from "./components/SwitchPorts";
 import { ChangesBar, ChangesProvider } from "./changes";
-import { ApiSetupModal, apiSetupSkipped } from "./components/ApiSetupModal";
+import { ApiSetupModal, shouldOfferApiSetup } from "./components/ApiSetupModal";
 import { ConfirmWriteModal } from "./components/ConfirmWriteModal";
 import { Fleet, useCollect } from "./components/Fleet";
 import { Inventory } from "./components/Inventory";
@@ -79,6 +80,25 @@ function Shell() {
   const [portSwitch, setPortSwitch] = useState<string | undefined>(undefined);
   const onArmReq = useCallback(() => setArming(true), []);
   const [conn, setConn] = useState<ConnState>({});
+  /** Live connect steps per device, from the backend's collect-progress events. */
+  const [steps, setSteps] = useState<Record<string, { label: string; lines: { at: number; text: string }[]; done: boolean }>>({});
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    listen<{ device_id: string; text: string }>("collect-progress", (e) => {
+      const { device_id, text } = e.payload;
+      setSteps((m) => {
+        const cur = m[device_id] ?? { label: "", lines: [], done: false };
+        const last = cur.lines[cur.lines.length - 1];
+        // Line-count updates replace the previous count for the same command.
+        const same = last && text.includes("lines read") && last.text.split(":").slice(0, 2).join(":") === text.split(":").slice(0, 2).join(":");
+        const lines = same ? [...cur.lines.slice(0, -1), { at: Date.now(), text }] : [...cur.lines, { at: Date.now(), text }].slice(-40);
+        return { ...m, [device_id]: { ...cur, lines, done: text === "Done" } };
+      });
+    })
+      .then((u) => (off = u))
+      .catch(() => undefined);
+    return () => off?.();
+  }, []);
   const [manage, setManage] = useState<ManageSel>({ kind: "none" });
   const [dlg, setDlg] = useState<{ title: string; text: string; danger?: boolean; input?: string; ok: string; onOk: (v: string) => Promise<void> | void } | null>(null);
   const [diag, setDiag] = useState<{ label: string; text: string | null } | null>(null);
@@ -127,6 +147,7 @@ function Shell() {
   const connect = useCallback(
     async (d: DeviceSummary, label: string, openAfter = true) => {
       setConn((c) => ({ ...c, [d.id]: { busy: true } }));
+      setSteps((m) => ({ ...m, [d.id]: { label, lines: [{ at: Date.now(), text: "Starting (read-only)" }], done: false } }));
       try {
         const o = await collect(d.id, label);
         if (o.status === "ok") {
@@ -140,7 +161,7 @@ function Shell() {
           if (o.warnings.length) setToast(`Connected with ${o.warnings.length} warning(s): ${o.warnings.slice(0, 2).join("; ")}`);
           // SSH-only device: offer to create a read-only REST API user.
           const hasSsh = !!d.ssh_username && (d.has_ssh_password || d.has_ssh_key);
-          if (openAfter && !d.has_api_token && hasSsh && !apiSetupSkipped(d.id)) {
+          if (openAfter && !d.has_api_token && hasSsh && shouldOfferApiSetup(d.id)) {
             net
               .apiSetupStage(d.id)
               .then((staged) => setApiSetup({ staged, d, label }))
@@ -390,6 +411,7 @@ function Shell() {
         />
       )}
       {dlg && <Dialog d={dlg} onClose={() => setDlg(null)} />}
+      <ConnectPanel steps={steps} conn={conn} onClose={(id) => setSteps((m) => { const n = { ...m }; delete n[id]; return n; })} />
       {diag && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal modal-wide">
@@ -506,6 +528,58 @@ function Dialog({ d, onClose }: { d: { title: string; text: string; danger?: boo
           </button>
         </footer>
       </div>
+    </div>
+  );
+}
+
+function ConnectPanel({
+  steps,
+  conn,
+  onClose,
+}: {
+  steps: Record<string, { label: string; lines: { at: number; text: string }[]; done: boolean }>;
+  conn: ConnState;
+  onClose: (id: string) => void;
+}) {
+  const [now, setNow] = useState(Date.now());
+  const ids = Object.keys(steps).filter((id) => conn[id]?.busy || conn[id]?.error || !steps[id].done);
+  useEffect(() => {
+    if (!ids.length) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [ids.length]);
+  if (!ids.length) return null;
+  return (
+    <div className="connect-panel">
+      {ids.slice(0, 3).map((id) => {
+        const s = steps[id];
+        const busy = conn[id]?.busy;
+        const err = conn[id]?.error;
+        const start = s.lines[0]?.at ?? now;
+        return (
+          <div key={id} className="connect-card">
+            <div className="row">
+              <span className={`dot ${busy ? "dot-busy" : err ? "dot-danger" : "dot-ok"}`} />
+              <b className="grow ellipsis">{s.label.split(" / ").pop()}</b>
+              <span className="muted small">{Math.round((now - start) / 1000)} s</span>
+              {!busy && (
+                <button className="icon-btn" onClick={() => onClose(id)} title="Close">
+                  ×
+                </button>
+              )}
+            </div>
+            {busy && <div className="progress-bar"><div /></div>}
+            <ol className="connect-steps">
+              {s.lines.slice(-7).map((l, i, arr) => (
+                <li key={i} className={i === arr.length - 1 && busy ? "current" : /failed|FAILED/.test(l.text) ? "bad" : "ok"}>
+                  {l.text}
+                </li>
+              ))}
+              {err && !busy && <li className="bad">{err}</li>}
+            </ol>
+          </div>
+        );
+      })}
     </div>
   );
 }

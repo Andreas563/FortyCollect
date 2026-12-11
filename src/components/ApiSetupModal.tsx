@@ -2,6 +2,15 @@ import { useState } from "react";
 import { api, ApiSetupOutcome, errText, net, StagedWrite } from "../api";
 
 const SKIP_KEY = "fc.apiSetup.skip";
+/** Devices already offered the setup in this run of the app. */
+const offered = new Set<string>();
+
+/** True the first time per app run (and only if not skipped for good). */
+export function shouldOfferApiSetup(deviceId: string): boolean {
+  if (offered.has(deviceId) || apiSetupSkipped(deviceId)) return false;
+  offered.add(deviceId);
+  return true;
+}
 
 /** Devices the user asked us not to offer the API-user setup for again. */
 export function apiSetupSkipped(deviceId: string): boolean {
@@ -67,6 +76,7 @@ export function ApiSetupModal({ staged, onClose }: Props) {
           Wi-Fi data. FortyCollect can create a read-only admin profile and an API user called <code>fortycollect</code>, generate its key and
           store it encrypted in the vault. The key is never shown.
         </p>
+        {staged.reason.startsWith("The API user") && <div className="callout callout-warn">{staged.reason}</div>}
         <dl className="kv">
           <dt>Channel</dt>
           <dd>SSH CLI as {staged.target.ssh_username ?? "?"}</dd>

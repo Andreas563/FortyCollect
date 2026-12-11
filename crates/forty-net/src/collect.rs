@@ -50,8 +50,9 @@ pub struct Collected {
     pub warnings: Vec<String>,
 }
 
-pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &str) -> Result<Collected, NetError> {
+pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &str, say: &(dyn Fn(String) + Send + Sync)) -> Result<Collected, NetError> {
     let mut warnings = Vec::new();
+    say("HTTPS: reading system status".into());
 
     // 1. Status. Errors here (trust, auth, reachability) are fatal.
     let status = rest.get("/api/v2/monitor/system/status").await?;
@@ -60,6 +61,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     // 2. Configuration. 7.6 and later want POST for the (read-only) backup.
     let fos = text(&status, &["version"]).and_then(|v| FosVersion::find(&v));
     let post_first = fos.map(|v| v.at_least(7, 6)).unwrap_or(false);
+    say(format!("HTTPS: FortiOS {} — downloading the configuration backup", fos.map(|v| v.to_string()).unwrap_or_else(|| "?".into())));
     let mut config_text = match rest.backup_config(post_first).await {
         Ok(t) if t.contains("config system") => Some(t),
         Ok(_) => None,
@@ -70,6 +72,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     };
     if config_text.is_none() {
         if let Some(s) = ssh {
+            say("SSH: reading the configuration (show full-configuration)".into());
             match s.read("show full-configuration").await {
                 Ok(t) if t.contains("config system") => config_text = Some(t),
                 Ok(t) => warnings.push(format!("Config over SSH returned no configuration: {}", t.chars().take(200).collect::<String>())),
@@ -102,6 +105,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
         snap.system.model = Some(format!("{name}-{n}"));
     }
 
+    say("HTTPS: reading live status (resources, interfaces, switches, APs, VPN)".into());
     let mut live = LiveStatus::default();
 
     // 3. Resources.

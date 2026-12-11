@@ -40,3 +40,6 @@ pub enum NetError {
     #[error("{0}")]
     Other(String),
 }
+
+/// Progress callback: short human-readable step descriptions for the UI.
+pub type Progress = std::sync::Arc<dyn Fn(String) + Send + Sync>;

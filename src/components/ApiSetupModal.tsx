@@ -64,7 +64,7 @@ export function ApiSetupModal({ staged, onClose }: Props) {
         </header>
         <p>
           <b>{staged.target.label}</b> is connected over SSH only. REST is faster and gives sessions, clients, logs and
-          Wi-Fi data. FortyCollect can create a read-only API user called <code>fortycollect</code>, generate its key and
+          Wi-Fi data. FortyCollect can create a read-only admin profile and an API user called <code>fortycollect</code>, generate its key and
           store it encrypted in the vault. The key is never shown.
         </p>
         <dl className="kv">
@@ -81,7 +81,7 @@ export function ApiSetupModal({ staged, onClose }: Props) {
         <pre className="payload">{staged.rendered}</pre>
         <div className="callout">
           <span>
-          The profile <code>super_admin_readonly</code> cannot change anything. Without trusted hosts the key works from any
+          The new profile <code>fortycollect_ro</code> only has read access, so the key cannot change anything. Without trusted hosts the key works from any
           address, so add trusted hosts on the FortiGate later if you want to limit it.
           </span>
         </div>

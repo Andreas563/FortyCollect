@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "forty-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "forty-net"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "forty-core",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "fortycollect"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "forty-core",
  "forty-net",

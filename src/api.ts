@@ -528,6 +528,7 @@ export const net = {
   snapshotRemove: (id: string) => invoke<void>("snapshot_remove", { id }),
   configImport: () => invoke<string | null>("config_import"),
   deviceCollect: (deviceId: string, note?: string) => invoke<CollectOutcome>("device_collect", { deviceId, note: note ?? null }),
+  deviceDiagnose: (deviceId: string) => invoke<string>("device_diagnose", { deviceId }),
   revisionsList: (deviceId: string) => invoke<RevisionMeta[]>("revisions_list", { deviceId }),
   revisionDiff: (deviceId: string, from: string, to: string) => invoke<SectionDiff[]>("revision_diff", { deviceId, from, to }),
   revisionText: (deviceId: string, id: string) => invoke<string>("revision_text", { deviceId, id }),

@@ -42,6 +42,7 @@ impl client::Handler for Pin {
 
 pub struct SshSession {
     handle: Handle<Pin>,
+    progress: Option<crate::Progress>,
 }
 
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
@@ -88,7 +89,18 @@ impl SshSession {
         if !ok {
             return Err(NetError::Auth("SSH login failed".into()));
         }
-        Ok(Self { handle })
+        Ok(Self { handle, progress: None })
+    }
+
+    /// Report console steps (login, banner, lines read) to `p`.
+    pub fn set_progress(&mut self, p: crate::Progress) {
+        self.progress = Some(p);
+    }
+
+    fn say(&self, msg: impl Into<String>) {
+        if let Some(p) = &self.progress {
+            p(msg.into());
+        }
     }
 
     /// Run one read-only command. Refused if the classifier calls it a write.
@@ -120,7 +132,12 @@ impl SshSession {
                 }
             }
             let (ch, host) = console.as_mut().unwrap();
-            let r = run_in_console(ch, host, l).await;
+            self.say(format!("SSH: running `{l}`"));
+            let r = run_in_console(ch, host, l, self.progress.as_ref()).await;
+            match &r {
+                Ok(t) => self.say(format!("SSH: `{l}` done ({} lines)", t.lines().count())),
+                Err(e) => self.say(format!("SSH: `{l}` failed: {e}")),
+            }
             if r.is_err() {
                 // Start a fresh console for the next command.
                 if let Some((ch, _)) = console.take() {
@@ -163,7 +180,7 @@ impl SshSession {
                     Some(h) => {
                         log.push(format!("prompt host: {h}"));
                         let t = std::time::Instant::now();
-                        match run_in_console(&mut ch, &h, "get system status").await {
+                        match run_in_console(&mut ch, &h, "get system status", None).await {
                             Ok(o) => {
                                 log.push(format!("get system status: OK in {:.1} s, {} lines", t.elapsed().as_secs_f32(), o.lines().count()));
                                 for l in o.lines().filter(|l| l.starts_with("Version") || l.starts_with("Hostname") || l.starts_with("Virtual domain") || l.starts_with("Operation Mode")).take(6) {
@@ -191,7 +208,11 @@ impl SshSession {
         let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
         ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
+        self.say("SSH: logged in, waiting for the prompt");
         let greeting = wait_ready(&mut ch).await?;
+        if greeting.to_ascii_lowercase().contains(BANNER_PROMPT) {
+            self.say("SSH: post-login banner accepted");
+        }
         let host = prompt_host(&greeting).ok_or_else(|| NetError::Other(format!("no FortiOS prompt after login: {}", greeting.trim())))?;
         Ok((ch, host))
     }
@@ -428,7 +449,9 @@ pub fn clean_paging(text: &str) -> String {
 }
 
 /// Type one command, page through `--More--`, and return what it printed.
-async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str) -> Result<String, NetError> {
+async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str, progress: Option<&crate::Progress>) -> Result<String, NetError> {
+    let mut lines = 0usize;
+    let mut next_report = 2000usize;
     ch.data(format!("{command}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
     let mut buf: Vec<u8> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
@@ -440,6 +463,13 @@ async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, comman
                 buf.extend_from_slice(&data);
                 if buf.len() > MAX_OUTPUT {
                     return Err(NetError::Other("command output too large".into()));
+                }
+                lines += data.iter().filter(|b| **b == b'\n').count();
+                if lines >= next_report {
+                    next_report += 2000;
+                    if let Some(p) = progress {
+                        p(format!("SSH: `{command}`: {lines} lines read…"));
+                    }
                 }
                 let tail = strip_ansi(&String::from_utf8_lossy(&buf[buf.len().saturating_sub(256)..]));
                 if tail.trim_end().ends_with("--More--") {

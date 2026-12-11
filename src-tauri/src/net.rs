@@ -193,11 +193,16 @@ async fn ssh_for(d: &Device) -> Option<Result<SshSession, NetError>> {
 type SshCollected = (Snapshot, Option<forty_core::fortios::config::ConfigDoc>, Option<String>, Vec<String>, &'static str);
 
 /// Collect the configuration and status over SSH only.
-async fn ssh_collect(dev: &Device, label: &str) -> Result<SshCollected, CollectOutcome> {
+async fn ssh_collect(dev: &Device, label: &str, say: &forty_net::Progress) -> Result<SshCollected, CollectOutcome> {
     match ssh_for(dev).await {
         None => Err(CollectOutcome::Failed { message: "no API token or SSH credentials stored for this FortiGate".into() }),
-        Some(Err(e)) => Err(outcome_from(e, "ssh")),
-        Some(Ok(s)) => {
+        Some(Err(e)) => {
+            say(format!("SSH: failed: {e}"));
+            Err(outcome_from(e, "ssh"))
+        }
+        Some(Ok(mut s)) => {
+            say("SSH: connected, host key OK, logged in".into());
+            s.set_progress(say.clone());
             let mut res = s.read_many(&["get system status".to_string(), "show full-configuration".to_string()]).await;
             s.close().await;
             let (_, cfg) = res.pop().unwrap();
@@ -245,8 +250,17 @@ fn apply_system_status(snap: &mut Snapshot, text: &str) {
 }
 
 #[tauri::command]
-pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid, note: Option<String>) -> CmdResult<CollectOutcome> {
+pub async fn device_collect(app: tauri::AppHandle, state: State<'_, AppState>, snaps: State<'_, Snapshots>, device_id: Uuid, note: Option<String>) -> CmdResult<CollectOutcome> {
     let (dev, label) = device_copy(&state, device_id)?;
+    let say: forty_net::Progress = {
+        let app = app.clone();
+        std::sync::Arc::new(move |text: String| {
+            use tauri::Emitter;
+            let _ = app.emit("collect-progress", serde_json::json!({ "device_id": device_id, "text": text }));
+        })
+    };
+    let say_ref: &(dyn Fn(String) + Send + Sync) = &*say;
+    say(if rest_for(&dev).is_some() { format!("HTTPS: connecting to {}:{}", dev.host, dev.api_port) } else { format!("SSH: connecting to {}:{} (no API token stored)", dev.host, dev.ssh_port) });
 
     let rest = match rest_for(&dev) {
         Some(Ok(r)) => Some(r),
@@ -256,14 +270,16 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
 
     let (mut snapshot, doc, config_text, mut warnings, source) = if let Some(rest) = &rest {
         // SSH is only opened if the API cannot provide the config.
-        match collect_live(rest, None, &label).await {
+        match collect_live(rest, None, &label, say_ref).await {
             Ok(c) if c.config.is_none() => {
                 let mut c = c;
+                say(format!("SSH: connecting to {}:{} for the configuration", dev.host, dev.ssh_port));
                 if let Some(ssh) = ssh_for(&dev).await {
                     match ssh {
-                        Ok(s) => {
+                        Ok(mut s) => {
+                            s.set_progress(say.clone());
                             let w = c.warnings.clone();
-                            c = match collect_live(rest, Some(&s), &label).await {
+                            c = match collect_live(rest, Some(&s), &label, say_ref).await {
                                 Ok(c) => c,
                                 Err(e) => return Ok(outcome_from(e, "https")),
                             };
@@ -285,9 +301,11 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
             Err(e) => {
                 // REST unreachable (wrong port, profile, trusted hosts …): use SSH.
                 let rest_err = e.to_string();
-                match ssh_collect(&dev, &label).await {
+                say(format!("HTTPS failed ({rest_err}); trying SSH on {}:{}", dev.host, dev.ssh_port));
+                match ssh_collect(&dev, &label, &say).await {
                     Ok((sn, d, t, mut w, src)) => {
-                        w.insert(0, format!("REST API failed on port {} ({rest_err}); collected over SSH instead.", dev.api_port));
+                        let hint = if matches!(e, NetError::Auth(_)) { " Right-click the FortiGate and choose \"Create a new API key over SSH\" to replace the key." } else { "" };
+                        w.insert(0, format!("REST API failed on port {} ({rest_err}); collected over SSH instead.{hint}", dev.api_port));
                         (sn, d, t, w, src)
                     }
                     Err(CollectOutcome::Failed { message }) => return Ok(CollectOutcome::Failed { message: format!("REST: {rest_err}. SSH: {message}") }),
@@ -296,7 +314,7 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
             }
         }
     } else {
-        match ssh_collect(&dev, &label).await {
+        match ssh_collect(&dev, &label, &say).await {
             Ok(x) => x,
             Err(o) => return Ok(o),
         }
@@ -318,6 +336,7 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
 
     // Save a revision when the configuration changed.
     if let Some(text) = &config_text {
+        say("Saving an encrypted revision if the configuration changed".into());
         let ver = snapshot.system.version.clone();
         let note = note.unwrap_or_default();
         let res = with_core(&state, |c| {
@@ -338,9 +357,11 @@ pub async fn device_collect(state: State<'_, AppState>, snaps: State<'_, Snapsho
         }
     }
 
+    say("Analysing the configuration".into());
     let report = analyze(doc.as_ref(), &snapshot);
     let id = device_id.to_string();
     snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot, report, device_id: Some(device_id) });
+    say("Done".into());
     Ok(CollectOutcome::Ok { snapshot_id: id, warnings })
 }
 
@@ -722,7 +743,22 @@ pub fn api_setup_stage(state: State<AppState>, snaps: State<Snapshots>, device_i
             ssh_username: d.credentials.ssh_username.clone(),
         };
         let action = WriteAction::Cli { lines: api_setup_lines(vdom_mode, &vdoms), hold_secs: 0 };
-        let s = c.guard.stage_api_setup(target, action, "Create read-only REST API user for FortyCollect")?;
+        // Does the API user already exist (from an earlier attempt or by hand)?
+        let exists = c
+            .revisions
+            .list(device_id)
+            .ok()
+            .and_then(|l| l.last().cloned())
+            .and_then(|r| c.revisions.get(device_id, r.id).ok())
+            .and_then(|t| parse(&t).ok())
+            .map(|d| d.rows("system api-user").iter().any(|(_, r)| r.key == API_USER))
+            .unwrap_or(false);
+        let reason = if exists {
+            format!("The API user \"{API_USER}\" already exists on this FortiGate, but FortyCollect has no key for it. This makes sure it is read-only and generates a new key (the old key stops working).")
+        } else {
+            "Create read-only REST API user for FortyCollect".to_string()
+        };
+        let s = c.guard.stage_api_setup(target, action, &reason)?;
         c.audit.append(NewEntry {
             event: Some(AuditEvent::Staged),
             device_id: Some(device_id),

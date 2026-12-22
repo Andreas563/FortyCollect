@@ -22,7 +22,7 @@ pub struct RevisionMeta {
     pub id: Uuid,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
-    /// SHA-256 of the normalised configuration.
+    /// SHA-256 of the normalised configuration without encrypted values.
     pub sha256: String,
     pub size: usize,
     pub version: Option<String>,
@@ -47,6 +47,27 @@ pub fn normalise(text: &str) -> String {
             continue;
         }
         out.push_str(l.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// The text that decides whether a configuration changed. FortiOS encrypts
+/// stored secrets with a new salt for every export, so `ENC` values and
+/// encrypted private keys differ each time and are left out.
+fn comparable(norm: &str) -> String {
+    let mut out = String::with_capacity(norm.len());
+    let mut key = false;
+    for l in norm.lines() {
+        if key {
+            key = !l.contains("-----END");
+            continue;
+        }
+        if l.contains("-----BEGIN") && l.contains("PRIVATE KEY") {
+            key = !l.contains("-----END");
+            continue;
+        }
+        out.push_str(l.split(" ENC ").next().unwrap_or(l));
         out.push('\n');
     }
     out
@@ -99,7 +120,7 @@ impl RevisionStore {
         if !norm.contains("config ") {
             return Ok(None);
         }
-        let hash = sha256_hex(norm.as_bytes());
+        let hash = sha256_hex(comparable(&norm).as_bytes());
         let mut list = self.list(device)?;
         if list.last().map(|r| r.sha256 == hash).unwrap_or(false) {
             return Ok(None);
@@ -108,6 +129,10 @@ impl RevisionStore {
             Some(r) => self.get(device, r.id).ok(),
             None => None,
         };
+        // Revisions saved before 0.5 were hashed with the encrypted values.
+        if prev.as_deref().is_some_and(|p| comparable(p) == comparable(&norm)) {
+            return Ok(None);
+        }
         let meta = RevisionMeta {
             id: Uuid::new_v4(),
             at: OffsetDateTime::now_utc(),
@@ -152,6 +177,11 @@ mod tests {
         assert!(r1.is_some());
         let a2 = a.replace("7.4.1", "7.4.2");
         assert!(store.save_if_changed(dev, &a2, None, "rest", "", |_| vec![]).unwrap().is_none());
+        // New salts for the same secrets are not a change.
+        let k1 = format!("{a}config system admin\n    edit \"x\"\n        set password ENC AAA\n        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\nabc\n-----END ENCRYPTED PRIVATE KEY-----\"\n    next\nend\n");
+        let dev2 = Uuid::new_v4();
+        assert!(store.save_if_changed(dev2, &k1, None, "rest", "", |_| vec![]).unwrap().is_some());
+        assert!(store.save_if_changed(dev2, &k1.replace("AAA", "BBB").replace("abc", "xyz"), None, "rest", "", |_| vec![]).unwrap().is_none());
         let b = a.replace("\"a\"", "\"b\"");
         let r2 = store.save_if_changed(dev, &b, None, "ssh", "", |p| vec![format!("prev {}", p.is_some())]).unwrap().unwrap();
         assert_eq!(r2.summary, vec!["prev true"]);

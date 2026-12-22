@@ -1,6 +1,6 @@
 // A table whose headers can be sorted (click: ↑ then ↓ then off), resized
 // (drag the right edge), reordered (drag a header onto another) and hidden.
-// The layout is remembered per table on this PC.
+// The layout is remembered per table in this browser or app.
 
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 

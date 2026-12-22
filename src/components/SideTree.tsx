@@ -12,8 +12,7 @@ export type ManageSel =
   | { kind: "none" }
   | { kind: "customer"; id: string }
   | { kind: "site"; id: string; customerId: string }
-  | { kind: "device"; id: string; siteId: string }
-  | { kind: "new-device"; siteId: string };
+  | { kind: "device"; id: string; siteId: string };
 
 interface Props {
   data: CustomerSummary[];
@@ -24,7 +23,8 @@ interface Props {
   onOpen: (snapshotId: string) => void;
   onManage: (s: ManageSel) => void;
   onAddCustomer: (name: string) => void;
-  onAddDevice: (customer: CustomerSummary) => void;
+  /** Without a customer: ask for it in the form. */
+  onAddDevice: (customer?: CustomerSummary) => void;
   onOpenFile: () => void;
   /** Rendered under the open FortiGate or file (its views). */
   deviceNav: ReactNode;
@@ -32,7 +32,7 @@ interface Props {
   onDiagnose: (d: DeviceSummary, label: string) => void;
   onApiSetup: (d: DeviceSummary, label: string) => void;
   onAddSite: (c: CustomerSummary) => void;
-  onAddDeviceToSite: (siteId: string) => void;
+  onAddDeviceToSite: (c: CustomerSummary, s: SiteSummary) => void;
   onCloseFile: (snapshotId: string) => void;
 }
 
@@ -66,7 +66,7 @@ export function SideTree(props: Props) {
 
   const siteMenu = (e: React.MouseEvent, c: CustomerSummary, s: SiteSummary) =>
     at(e, `${c.name} / ${s.name}`, [
-      { label: "Add FortiGate here…", onClick: () => props.onAddDeviceToSite(s.id) },
+      { label: "Add FortiGate here…", onClick: () => props.onAddDeviceToSite(c, s) },
       { label: "Edit site…", onClick: () => onManage({ kind: "site", id: s.id, customerId: c.id }) },
       { sep: true, label: "" },
       { label: "Delete site…", danger: true, onClick: () => props.onDelete("site", s.id, s.name, `${s.devices.length} FortiGate(s) with their stored credentials and saved revisions`) },
@@ -143,8 +143,8 @@ export function SideTree(props: Props) {
       )}
       {data.length > 6 && <input className="stree-filter" placeholder="Find FortiGate…" value={q} onChange={(e) => setQ(e.target.value)} />}
       {data.length === 0 && !adding && (
-        <button className="stree-empty" onClick={() => setAdding(true)}>
-          + Add your first customer
+        <button className="stree-empty" onClick={() => onAddDevice()}>
+          + Add FortiGate
         </button>
       )}
       {data.map((c) => {

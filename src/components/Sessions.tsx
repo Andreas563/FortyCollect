@@ -17,7 +17,7 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
     return (
       <div className="page">
         <h1>Sessions</h1>
-        <div className="callout callout-warn">The session table is live data. Open a FortiGate from the Fleet view (not a config file) to see it.</div>
+        <div className="callout callout-warn">The session table is live data. Open a FortiGate from the Dashboard (not a config file) to see it.</div>
       </div>
     );
   }

@@ -45,6 +45,20 @@ pub struct SshSession {
     progress: Option<crate::Progress>,
 }
 
+/// What a write script did.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptRun {
+    pub output: String,
+    /// Why the script stopped before its last line.
+    pub stopped: Option<String>,
+}
+
+/// Lines that may fail without stopping a script: removing something that is
+/// already gone leaves the FortiGate as intended.
+pub fn may_fail(line: &str) -> bool {
+    matches!(line.split_whitespace().next(), Some("delete" | "unset"))
+}
+
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
 impl SshSession {
@@ -217,91 +231,101 @@ impl SshSession {
         Ok((ch, host))
     }
 
-    /// Run a released write script in an interactive shell.
-    pub async fn run_script(&self, lines: &[String], hold_secs: u32) -> Result<String, NetError> {
-        let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
+    /// Type a released script one line at a time and wait for the prompt after
+    /// each. Nothing is typed that the user did not see:
+    ///
+    /// * The first rejected line stops the script, unless `tolerate` accepts
+    ///   it. The session is then closed as it is, so FortiOS drops the object
+    ///   that was being edited; objects finished with `next` or `end` stay.
+    /// * A question such as "(y/n)" is only answered when the script's own
+    ///   next line is that answer.
+    /// * "Please enter current administrator password:" (7.4+, when an admin or
+    ///   API user is saved) is answered with `admin_password`, or stops the
+    ///   script. FortiOS does not echo it, so it is never in the output.
+    ///
+    /// With `hold_secs` the console stays open after the last line to capture
+    /// debug output. Closing it also ends the debug output.
+    pub async fn run_script(&self, lines: &[String], hold_secs: u32, admin_password: Option<&str>, tolerate: fn(&str) -> bool) -> Result<ScriptRun, NetError> {
+        let conn = |e: russh::Error| NetError::Connect(e.to_string());
+        let mut ch = self.handle.channel_open_session().await.map_err(conn)?;
+        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(conn)?;
+        ch.request_shell(true).await.map_err(conn)?;
         // Get past a post-login banner ("Press 'a' to accept") before typing,
         // otherwise the first character of the script answers the banner.
         let greeting = wait_ready(&mut ch).await?;
-        let greeting = strip_banner(&greeting);
-        let mut script = String::new();
-        for l in lines {
-            script.push_str(l);
-            script.push('\n');
-        }
-        if hold_secs == 0 {
-            script.push_str("exit\n");
-            ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-            return collect(&mut ch, Duration::from_secs(180)).await.map(|o| greeting + &strip_ansi(&o));
-        }
-        // Keep the console open to capture debug output, then leave.
-        ch.data(script.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        let mut out = Vec::new();
-        let until = tokio::time::Instant::now() + Duration::from_secs(hold_secs as u64);
-        loop {
-            match tokio::time::timeout_at(until, ch.wait()).await {
-                Err(_) => break,
-                Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
-                    out.extend_from_slice(&data);
-                    if out.len() > MAX_OUTPUT {
-                        break;
-                    }
-                }
-                Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
-                    return Ok(greeting + &String::from_utf8_lossy(&out).replace("\r\n", "\n"));
-                }
-                Ok(_) => {}
+        let mut run = ScriptRun { output: strip_banner(&greeting), stopped: None };
+        for (i, line) in lines.iter().enumerate() {
+            let last = i + 1 == lines.len();
+            ch.data(format!("{line}\n").as_bytes()).await.map_err(conn)?;
+            if last && hold_secs > 0 {
+                break;
             }
-        }
-        ch.data(&b"exit\n"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        let rest = collect(&mut ch, Duration::from_secs(30)).await.unwrap_or_default();
-        Ok(greeting + &String::from_utf8_lossy(&out).replace("\r\n", "\n") + &rest)
-    }
-
-    /// Type a script one line at a time, waiting for the prompt after each.
-    /// When FortiOS asks "Please enter current administrator password:" (7.4+
-    /// when an admin or API user is saved), answer with `admin_password`. The
-    /// password is never echoed by FortiOS and never appears in the output.
-    pub async fn run_interactive(&self, lines: &[String], admin_password: Option<&str>) -> Result<String, NetError> {
-        let mut ch = self.handle.channel_open_session().await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.request_pty(false, "vt100", 512, 1000, 0, 0, &[]).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        ch.request_shell(true).await.map_err(|e| NetError::Connect(e.to_string()))?;
-        let greeting = wait_ready(&mut ch).await?;
-        let mut out = strip_banner(&greeting);
-        let mut queue: std::collections::VecDeque<String> = lines.iter().cloned().collect();
-        queue.push_back("exit".into());
-        while let Some(line) = queue.pop_front() {
-            ch.data(format!("{line}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
+            // Debug output can hide the prompt, so capture scripts do not wait long.
+            let quiet = Duration::from_secs(if hold_secs > 0 { 3 } else { 45 });
             loop {
-                let (chunk, closed) = read_until_prompt(&mut ch, Duration::from_secs(60)).await?;
-                out.push_str(&chunk);
-                if closed {
-                    return Ok(out);
-                }
-                if is_password_prompt(&chunk) {
-                    match admin_password {
+                let step = match read_step(&mut ch, quiet).await {
+                    Ok(s) => s,
+                    // The connection broke: say how far the script got.
+                    Err(e) => {
+                        run.stopped = Some(format!("the connection failed after line {} (`{}`): {e}", i + 1, line.trim()));
+                        return Ok(run);
+                    }
+                };
+                run.output.push_str(&step.text);
+                let at = format!("line {} (`{}`)", i + 1, line.trim());
+                match step.end {
+                    StepEnd::Closed => {
+                        if !last {
+                            run.stopped = Some(format!("FortiOS closed the session after {at}"));
+                        }
+                        return Ok(run);
+                    }
+                    StepEnd::Password => match admin_password {
                         Some(pw) => {
                             let mut msg = Zeroizing::new(pw.to_string());
                             msg.push('\n');
-                            ch.data(msg.as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
-                            out.push_str("<password sent>\n");
+                            ch.data(msg.as_bytes()).await.map_err(conn)?;
+                            run.output.push_str("<password sent>\n");
                             continue;
                         }
-                        None => {
-                            // Cancel the prompt and stop: the rest would be read as a password.
-                            let _ = ch.data(&b"\x03"[..]).await;
-                            out.push_str("\nFortyCollect: FortiOS asked for the administrator password, but no SSH password is stored.\n");
-                            let _ = ch.data(&b"exit\n"[..]).await;
-                            return Ok(out);
+                        None => run.stopped = Some(format!("FortiOS asked for a password after {at}. Nothing was answered.")),
+                    },
+                    StepEnd::Question if !lines.get(i + 1).is_some_and(|n| matches!(n.trim(), "y" | "n")) => {
+                        run.stopped = Some(format!("FortiOS asked a question after {at}. It was not answered. Add a line with `y` after it if you want to confirm."));
+                    }
+                    StepEnd::Quiet if hold_secs == 0 => run.stopped = Some(format!("FortiOS did not return to the prompt after {at}")),
+                    _ => {
+                        if let Some(e) = step_error(&step.text, line).filter(|_| !tolerate(line)) {
+                            run.stopped = Some(format!("FortiOS rejected {at}: {e}"));
                         }
                     }
+                }
+                if run.stopped.is_some() {
+                    let _ = ch.close().await;
+                    return Ok(run);
                 }
                 break;
             }
         }
-        Ok(out)
+        if hold_secs > 0 {
+            let mut out = Vec::new();
+            let until = tokio::time::Instant::now() + Duration::from_secs(hold_secs as u64);
+            while let Ok(msg) = tokio::time::timeout_at(until, ch.wait()).await {
+                match msg {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        out.extend_from_slice(&data);
+                        if out.len() > MAX_OUTPUT {
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+            run.output.push_str(&strip_ansi(&String::from_utf8_lossy(&out)).replace("\r\n", "\n"));
+        }
+        let _ = ch.close().await;
+        Ok(run)
     }
 
     pub async fn close(self) {
@@ -518,63 +542,87 @@ pub fn is_password_prompt(chunk: &str) -> bool {
     last.contains("password") && last.ends_with(':')
 }
 
-/// Read until the console shows a prompt (`#`, `$` or a password question),
-/// goes quiet for 3 s, or closes. Returns the text and whether it closed.
-async fn read_until_prompt(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<(String, bool), NetError> {
+enum StepEnd {
+    Prompt,
+    Password,
+    Question,
+    Quiet,
+    Closed,
+}
+
+struct Step {
+    text: String,
+    end: StepEnd,
+}
+
+/// "Do you want to continue? (y/n)"
+pub fn is_question(text: &str) -> bool {
+    let t = text.trim_end().trim_end_matches([':', '?']).trim_end().to_ascii_lowercase();
+    t.ends_with("(y/n)") || t.ends_with("[y/n]")
+}
+
+/// Read what one typed line printed, up to the next prompt or question.
+async fn read_step(ch: &mut russh::Channel<client::Msg>, quiet: Duration) -> Result<Step, NetError> {
     let mut out: Vec<u8> = Vec::new();
-    let deadline = tokio::time::Instant::now() + limit;
+    let text = |out: &[u8]| clean_paging(&String::from_utf8_lossy(out));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
-        let until = std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(3));
+        let until = std::cmp::min(deadline, tokio::time::Instant::now() + quiet);
         match tokio::time::timeout_at(until, ch.wait()).await {
-            Err(_) => break,
+            Err(_) => return Ok(Step { text: text(&out), end: StepEnd::Quiet }),
             Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                 out.extend_from_slice(&data);
                 if out.len() > MAX_OUTPUT {
                     return Err(NetError::Other("command output too large".into()));
                 }
-                let text = clean_paging(&String::from_utf8_lossy(&out));
-                let last = text.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
-                if is_password_prompt(&text) || ((last.ends_with('#') || last.ends_with('$')) && text.ends_with(' ')) {
-                    break;
+                let tail = text(&out[out.len().saturating_sub(2048)..]);
+                if String::from_utf8_lossy(&out[out.len().saturating_sub(64)..]).trim_end().ends_with("--More--") {
+                    ch.data(&b" "[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
+                    continue;
                 }
+                // The first newline ends the echo of the typed line; before it
+                // the text is our own.
+                if !out.contains(&b'\n') {
+                    continue;
+                }
+                let last = tail.trim_end_matches([' ', '\r', '\n']).rsplit('\n').next().unwrap_or("");
+                let end = if is_password_prompt(&tail) {
+                    StepEnd::Password
+                } else if is_question(&tail) {
+                    StepEnd::Question
+                } else if (last.ends_with('#') || last.ends_with('$')) && tail.ends_with(' ') {
+                    StepEnd::Prompt
+                } else {
+                    continue;
+                };
+                return Ok(Step { text: text(&out), end });
             }
-            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
-                return Ok((strip_ansi(&String::from_utf8_lossy(&out)).replace("\r\n", "\n"), true));
-            }
+            Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => return Ok(Step { text: text(&out), end: StepEnd::Closed }),
             Ok(_) => {}
         }
     }
-    Ok((strip_ansi(&String::from_utf8_lossy(&out)).replace("\r\n", "\n"), false))
 }
 
-async fn collect(ch: &mut russh::Channel<client::Msg>, limit: Duration) -> Result<String, NetError> {
-    let mut out = Vec::new();
-    let mut answered = false;
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        let msg = tokio::time::timeout_at(deadline, ch.wait()).await.map_err(|_| NetError::Timeout)?;
-        match msg {
-            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                out.extend_from_slice(&data);
-                if out.len() > MAX_OUTPUT {
-                    return Err(NetError::Other("command output too large".into()));
-                }
-                // A post-login banner also holds exec commands until it is accepted.
-                if !answered && has_banner_prompt(&out) {
-                    ch.data(&b"a"[..]).await.map_err(|e| NetError::Connect(e.to_string()))?;
-                    answered = true;
-                }
-            }
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-            _ => {}
-        }
+/// The first error FortiOS printed for one typed line, ignoring the echo of
+/// the line itself (a comment may contain words such as "invalid").
+fn step_error(text: &str, line: &str) -> Option<String> {
+    let mut rows: Vec<&str> = text.split('\n').collect();
+    if rows.first().is_some_and(|r| r.trim_end().ends_with(line.trim())) {
+        rows.remove(0);
     }
-    Ok(String::from_utf8_lossy(&out).replace("\r\n", "\n"))
+    rows.pop(); // the next prompt
+    rows.iter().map(|r| r.trim()).find(|r| is_error_line(r)).map(String::from)
+}
+
+fn is_error_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    FORTIOS_ERRORS.iter().any(|e| low.contains(e))
 }
 
 /// Error lines FortiOS prints when a CLI line is rejected. FortiOS keeps going
 /// after an error inside a `config` block, so these must be read from the
-/// output to know whether a push really applied.
+/// output to know whether a push really applied. The script runner stops at the
+/// first one.
 const FORTIOS_ERRORS: &[&str] = &[
     "command fail",
     "command parse error",
@@ -602,8 +650,7 @@ pub fn detect_errors(output: &str) -> Vec<String> {
         if t.is_empty() {
             continue;
         }
-        let low = t.to_ascii_lowercase();
-        if FORTIOS_ERRORS.iter().any(|e| low.contains(e)) {
+        if is_error_line(t) && !t.contains(" # ") {
             match last_cmd {
                 Some(c) => out.push(format!("{t}  (after: {c})")),
                 None => out.push(t.to_string()),
@@ -631,7 +678,7 @@ pub fn parse_api_key(output: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_paging, cut_output, detect_errors, is_password_prompt, parse_api_key, prompt_host, strip_banner};
+    use super::{clean_paging, cut_output, detect_errors, is_password_prompt, is_question, may_fail, step_error, parse_api_key, prompt_host, strip_banner};
 
     #[test]
     fn pages_and_cuts_console_output() {
@@ -670,5 +717,16 @@ mod tests {
         assert_eq!(e.len(), 3, "{e:?}");
         assert!(e[0].contains("set srcaddr"));
         assert!(detect_errors("FGT # config system global\nFGT (global) # set admintimeout 15\nFGT (global) # end\nFGT # exit\n").is_empty());
+    }
+
+    #[test]
+    fn stops_only_on_real_errors() {
+        assert!(is_question("This operation will reboot the system !\nDo you want to continue? (y/n)"));
+        assert!(!is_question("FGT # "));
+        let t = "set comments \"invalid \"\nFGT (5) # ";
+        assert_eq!(step_error(t, "    set comments \"invalid \""), None);
+        let t = "set srcaddr \"nope\"\nentry not found in datasource\n\nvalue parse error before 'nope'\nCommand fail. Return code -3\nFGT (5) # ";
+        assert_eq!(step_error(t, "set srcaddr \"nope\"").as_deref(), Some("entry not found in datasource"));
+        assert!(may_fail("    delete 5") && may_fail("unset x") && !may_fail("set x 1"));
     }
 }

@@ -81,6 +81,11 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
+/// Percent-encode a query value.
+pub fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'_') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 pub struct RestClient {
     base: String,
     token: Zeroizing<String>,
@@ -104,6 +109,9 @@ impl RestClient {
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .no_proxy()
+            // A redirect could carry the request, and for writes the body, to a
+            // place the user never saw. The FortiOS API does not use them.
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(120))
             .user_agent(concat!("FortyCollect/", env!("CARGO_PKG_VERSION")))
@@ -146,7 +154,7 @@ impl RestClient {
             if !path.contains("vdom=") && !path.contains("scope=global") {
                 u.push(if path.contains('?') { '&' } else { '?' });
                 u.push_str("vdom=");
-                u.push_str(v);
+                u.push_str(&enc(v));
             }
         }
         u
@@ -156,6 +164,9 @@ impl RestClient {
         let st = resp.status();
         if st.is_success() {
             return Ok(resp);
+        }
+        if st.is_redirection() {
+            return Err(NetError::Other(format!("{} answered with a redirect ({}). This port is probably not the HTTPS admin port.", path.split('?').next().unwrap_or(path), st.as_u16())));
         }
         let body = resp.text().await.unwrap_or_default();
         Err(match st.as_u16() {

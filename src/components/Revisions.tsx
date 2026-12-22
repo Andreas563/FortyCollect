@@ -7,7 +7,7 @@ function when(at: string) {
 }
 
 /**
- * Saved configuration revisions of one FortiGate (encrypted on this PC).
+ * Saved configuration revisions of one FortiGate (stored encrypted).
  * A revision is written whenever a connect sees a changed configuration, and
  * after every push from FortyCollect.
  */
@@ -70,7 +70,8 @@ export function Revisions({ v }: { v: SnapshotView }) {
     <div className="page">
       <h1>Configuration revisions</h1>
       <p className="muted">
-        The configuration is saved (encrypted) every time FortyCollect sees it change, and after each push. Pick two revisions to compare.
+        The configuration is saved (encrypted) every time FortyCollect sees it change, and after each push. Pick two revisions to compare. FortiOS encrypts
+        passwords anew in every export, so a changed password cannot be shown here.
       </p>
       {err && <div className="callout callout-error">{err}</div>}
       {list.length === 0 && <p className="muted">No revisions yet. Connect to the FortiGate to save the first one.</p>}

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { ComponentProps, useEffect, useMemo, useState } from "react";
 import { CollectOutcome, CustomerSummary, DeviceSummary, errText, net, SnapshotListItem } from "../api";
+import { QuickConnect } from "./QuickConnect";
 import { ConnState } from "./SideTree";
 import { useTrust } from "./TrustDialog";
 
@@ -9,8 +10,11 @@ interface Props {
   reloadSnapshots: () => Promise<void>;
   open: (snapshotId: string) => void;
   conn: ConnState;
-  connect: (d: DeviceSummary, label: string, openAfter: boolean) => Promise<void>;
-  onAddCustomer: () => void;
+  connect: (d: DeviceSummary, label: string, openAfter: boolean) => Promise<string | null>;
+  quickForm: Omit<ComponentProps<typeof QuickConnect>, "onBusy" | "onDone" | "onCancel" | "preset">;
+  /** The vault has been read, so an empty list really is empty. */
+  loaded: boolean;
+  onAdd: () => void;
 }
 
 /** Collect from one device, handling trust prompts. Returns the outcome. */
@@ -30,11 +34,13 @@ export function useCollect() {
   };
 }
 
-export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, onAddCustomer }: Props) {
+export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, quickForm, loaded, onAdd }: Props) {
   const rows = conn;
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
+  // The first setup stays on screen while it runs, also after the FortiGate is stored.
+  const [first, setFirst] = useState(false);
 
   const devices = useMemo(
     () =>
@@ -81,6 +87,31 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, 
     { sw: 0, swOff: 0, ap: 0, apOff: 0, high: 0 },
   );
 
+  if (first || (loaded && devices.length === 0 && files.length === 0)) {
+    return (
+      <div className="page">
+        <div className="card first">
+          <div className="first-head">
+            <img src="/logo.svg" alt="" width={56} height={56} />
+            <div>
+              <h2>Connect your first FortiGate</h2>
+              <p className="muted small">Type its address and an administrator login. FortyCollect reads the rest from the FortiGate.</p>
+            </div>
+          </div>
+          <QuickConnect {...quickForm} onBusy={(b) => b && setFirst(true)} onDone={() => setFirst(false)} />
+          <p className="muted small">
+            No FortiGate at hand?{" "}
+            <button className="link" onClick={importFile}>
+              Open a config file
+            </button>{" "}
+            and analyse it offline.
+          </p>
+          {error && <div className="callout callout-error">{error}</div>}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="page">
       <div className="row">
@@ -89,13 +120,16 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, 
         <button className="btn" onClick={importFile}>
           Open config file…
         </button>
+        <button className="btn" onClick={onAdd}>
+          + Add FortiGate
+        </button>
         <button className="btn btn-primary" disabled={running || devices.length === 0} onClick={all}>
           {running ? "Connecting…" : `Connect to all (${devices.length})`}
         </button>
       </div>
       <p className="muted">
-        Connecting only reads from the FortiGates (REST GET and read-only CLI). Results stay in memory on this PC and are cleared when the app
-        closes. Click a FortiGate in the list on the left to connect to it and open it.
+        Connecting only reads from the FortiGates (REST GET and read-only CLI). Results stay in memory and are cleared when FortyCollect
+        closes or locks. Click a FortiGate in the list on the left to connect to it and open it.
       </p>
       {error && <div className="callout callout-error">{error}</div>}
 
@@ -166,9 +200,8 @@ export function Fleet({ vault, snapshots, reloadSnapshots, open, conn, connect, 
               <td colSpan={9}>
                 <div className="empty">
                   <h2>No FortiGates yet</h2>
-                  <p className="muted">Add a customer, then add its FortiGates with their address and a read-only REST API token or SSH login.</p>
-                  <button className="btn btn-primary" onClick={onAddCustomer}>
-                    + Add customer
+                  <button className="btn btn-primary" onClick={onAdd}>
+                    + Add FortiGate
                   </button>
                 </div>
               </td>

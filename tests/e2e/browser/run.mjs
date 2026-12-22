@@ -1,0 +1,260 @@
+// Drives the real UI against the pretend FortiGates and compares what they
+// received with what the pop-ups showed.
+import { chromium } from "playwright";
+import { writeFileSync } from "node:fs";
+import http from "node:http";
+
+const URL_ = "http://localhost:8088";
+const PW = "mock-password-1";
+const PHRASE = "four random test words";
+const NEXT = "another long passphrase";
+let failed = 0;
+const ok = (cond, what, more = "") => {
+  console.log(`${cond ? "ok  " : "FAIL"} ${what}${cond ? "" : ` ${more}`}`);
+  if (!cond) failed++;
+};
+const record = async (host) => (await fetch(`http://${host}:9000/`)).json();
+const lines = (t) => t.split("\n").filter((l) => l.trim() && !l.startsWith("#")).map((l) => l.trimEnd());
+const raw = (opts, body) =>
+  new Promise((res, rej) => {
+    const r = http.request({ host: "127.0.0.1", port: 8088, method: "GET", ...opts }, (x) => {
+      let b = "";
+      x.on("data", (d) => (b += d)).on("end", () => res({ status: x.statusCode, headers: x.headers, body: b }));
+    });
+    r.on("error", rej);
+    if (body) r.write(body);
+    r.end();
+  });
+
+for (let i = 0; i < 60; i++) {
+  if (await fetch(URL_ + "/api/state").then((r) => r.ok, () => false)) break;
+  await new Promise((r) => setTimeout(r, 500));
+}
+
+// ----- The server without a browser
+const J = { "Content-Type": "application/json" };
+ok((await raw({ path: "/api/state", headers: { Host: "evil.example" } })).status === 421, "unknown host name refused");
+ok((await raw({ path: "/api/rpc", method: "POST", headers: { ...J, Host: "localhost:8088", Origin: "http://localhost:8088", "X-FortyCollect": "1" } }, '{"cmd":"vault_list","args":{}}')).status === 401, "calls without sign-in refused");
+ok((await raw({ path: "/api/setup", method: "POST", headers: { ...J, Host: "localhost:8088", Origin: "http://evil.example", "X-FortyCollect": "1" } }, '{"passphrase":"xxxxxxxxxxxxxxxx"}')).status === 403, "request from another site refused");
+ok((await raw({ path: "/api/setup", method: "POST", headers: { ...J, Host: "localhost:8088", Origin: "http://localhost:8088" } }, '{"passphrase":"xxxxxxxxxxxxxxxx"}')).status === 403, "request without the header refused");
+
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
+const page = await ctx.newPage();
+page.setDefaultTimeout(30000);
+const problems = [];
+page.on("console", (m) => m.type() === "error" && problems.push(m.text()));
+page.on("pageerror", (e) => problems.push(String(e)));
+const shot = (n) => page.screenshot({ path: `/out/${n}.png` });
+const modal = page.locator(".modal").last();
+const nav = (name) => page.locator(".stree-views").getByRole("button", { name, exact: true }).click();
+const btn = (name) => page.getByRole("button", { name, exact: true });
+
+async function connect(address, password) {
+  await page.locator('input[name="address"]').fill(address);
+  await page.locator('input[name="password"]').fill(password);
+  await btn("Connect").or(btn("Try again")).click();
+}
+
+try {
+  // ----- First start
+  await page.goto(URL_);
+  await page.getByText("Choose a passphrase").waitFor();
+  await page.locator('input[type="password"]').nth(0).fill("short");
+  ok(await btn("Start").isDisabled(), "short passphrase not accepted");
+  await page.locator('input[type="password"]').nth(0).fill(PHRASE);
+  await page.locator('input[type="password"]').nth(1).fill(PHRASE);
+  await shot("01-passphrase");
+  await btn("Start").click();
+  await page.getByText("Connect your first FortiGate").waitFor();
+  await shot("02-first-fortigate");
+
+  // ----- Setup: a wrong password first, then two clicks
+  await connect("fgt74", "wrong");
+  await page.locator(".quick .callout-error").waitFor();
+  ok((await page.locator(".quick .callout-error").innerText()).includes("login failed"), "wrong password is explained in the form", await page.locator(".quick .callout-error").innerText());
+  await shot("03-wrong-password");
+  await page.locator('input[name="password"]').fill(PW);
+  await btn("Try again").click(); // click one
+  await modal.getByText("Set up REST API access?").waitFor();
+  let before = await record("fgt74");
+  ok(before.typed.join("|") === "get system status|show full-configuration", "first connect only reads", before.typed.join("|"));
+  const shown = lines(await modal.locator("pre.payload").innerText());
+  await shot("04-api-user-popup");
+  await modal.getByRole("button", { name: "Send these commands" }).click(); // click two
+  await page.locator(".toast", { hasText: "API user" }).waitFor();
+  await page.getByText("Live: ").waitFor();
+  let after = await record("fgt74");
+  ok(JSON.stringify(after.typed.slice(before.typed.length).map((l) => l.trimEnd())) === JSON.stringify(shown), "7.4: the FortiGate received exactly the lines in the pop-up", JSON.stringify([after.typed.slice(before.typed.length), shown]));
+  ok((await page.locator("h1").first().innerText()) === "fw-office", "opened, and named after its hostname");
+  await page.locator(".stree-devbtn", { hasText: "fw-office" }).waitFor();
+  ok(true, "the list shows the hostname");
+  await shot("05-overview");
+
+  // ----- Every view
+  for (const [name, text] of [
+    ["Health", "What needs attention"],
+    ["Policies", "lan-out"],
+    ["Interfaces", "wan1"],
+    ["Switch topology", "SW-CORE"],
+    ["Switch ports", "port1"],
+    ["Wi-Fi / APs", "AP-Reception"],
+    ["Clients", "web01"],
+    ["Best practice", "Best practice & cleanup"],
+    ["Firmware & upgrade", "Known vulnerabilities"],
+    ["Config revisions", "First saved revision"],
+    ["Troubleshoot", "Playbooks"],
+  ]) {
+    await nav(name);
+    if (name === "Clients") await page.getByRole("button", { name: /Load clients|Refresh/ }).click().catch(() => undefined);
+    const seen = await page.locator("main").getByText(text).filter({ visible: true }).first().waitFor({ timeout: 15000 }).then(() => true, () => false);
+    await page.waitForTimeout(400);
+    await shot("view-" + name.toLowerCase().replace(/[^a-z]+/g, "-"));
+    ok(seen, `view: ${name}`);
+  }
+  await nav("Health");
+  await page.getByText("Hardware sensor alarm: Fan 1").waitFor();
+  ok(await page.getByText("broadcasting your SSID Demo-Corp").isVisible(), "health finds the copied SSID");
+  await nav("Sessions");
+  await page.locator("main").getByRole("button", { name: /Load|Refresh|Apply|Search/ }).first().click();
+  await page.locator("main").getByText("10.0.10.20").first().waitFor();
+  await shot("view-sessions");
+  ok(true, "view: Sessions");
+  await nav("Logs");
+  await page.locator("main").getByRole("button", { name: /Load|Refresh/ }).first().click();
+  await page.locator("main").getByText("192.0.2.80").first().waitFor();
+  ok(true, "view: Logs");
+
+  // ----- Path check
+  await nav("Path check");
+  await page.locator('input[name="src"]').fill("10.0.10.25");
+  await page.locator('input[name="dst"]').fill("203.0.113.50");
+  await btn("Check").click();
+  await page.getByText("Allowed by policy 1 (lan-out)").waitFor();
+  await shot("06-path-allowed");
+  await page.locator('input[name="src"]').fill("203.0.113.9");
+  await btn("Check").click();
+  await page.getByText("No policy allows this traffic").waitFor();
+  await shot("07-path-blocked");
+  ok(true, "path check: allowed and blocked");
+
+  // ----- Read-only by default
+  await nav("Troubleshoot");
+  const cmd = page.locator("main input.mono").first();
+  await cmd.fill("execute reboot");
+  await page.waitForTimeout(400);
+  ok(await page.locator("main").getByRole("button", { name: "Push…" }).first().isDisabled(), "a command that writes cannot be sent in read-only mode");
+  after = await record("fgt74");
+  const reqs = after.requests.filter((r) => !r.startsWith("GET "));
+  ok(reqs.length === 0, "7.4: only GET requests over the API", reqs.join("; "));
+
+  // ----- A push: cancel first, then send
+  await btn("Enable write mode…").first().click();
+  await modal.getByRole("button", { name: "Enable write mode", exact: true }).click();
+  await nav("Best practice");
+  const card = page.locator(".finding", { has: page.locator(".tag", { hasText: "fix available" }) }).first();
+  await card.locator(".finding-head").click();
+  before = await record("fgt74");
+  await card.getByRole("button", { name: "Push this fix…" }).click();
+  await modal.getByText("Push exactly these commands").waitFor();
+  ok(await modal.getByRole("button", { name: /^Push to/ }).isDisabled(), "a push needs its own confirmation");
+  await modal.getByRole("button", { name: "Cancel" }).click();
+  ok((await record("fgt74")).typed.length === before.typed.length, "cancel sends nothing");
+  await card.getByRole("button", { name: "Push this fix…" }).click();
+  await modal.locator("pre.payload").first().waitFor();
+  const push = lines(await modal.locator("pre.payload").first().innerText());
+  await modal.locator('input[type="checkbox"]').check();
+  await shot("08-push-popup");
+  await modal.getByRole("button", { name: /^Push to/ }).click();
+  await modal.getByText("applied").waitFor();
+  const sent = (await record("fgt74")).typed.slice(before.typed.length).slice(0, push.length);
+  ok(JSON.stringify(sent.map((l) => l.trimEnd())) === JSON.stringify(push), "the FortiGate received exactly the pushed lines", JSON.stringify([sent, push]));
+  await shot("09-push-result");
+  await modal.getByRole("button", { name: "Close" }).click();
+  await btn("Back to read-only").click();
+
+  // ----- 7.6 (multi-VDOM, other HTTPS port, POST backup) and 8.0 (HA)
+  for (const [host, name] of [["fgt76", "fw-campus"], ["fgt80", "fw-dc"]]) {
+    await page.locator(".sidebar").getByRole("button", { name: "Dashboard" }).click();
+    await page.locator("main").getByRole("button", { name: "+ Add FortiGate" }).click();
+    await modal.getByText("Add FortiGate").first().waitFor();
+    await connect(host, PW);
+    await page.getByText("Set up REST API access?").waitFor();
+    const b = await record(host);
+    const want = lines(await modal.locator("pre.payload").innerText());
+    await modal.getByRole("button", { name: "Send these commands" }).click();
+    await page.getByText("Live: ").waitFor();
+    const got = (await record(host)).typed.slice(b.typed.length).slice(0, want.length);
+    ok(JSON.stringify(got.map((l) => l.trimEnd())) === JSON.stringify(want), `${name}: received exactly the lines in the pop-up`, JSON.stringify([got, want]));
+    ok((await page.locator("h1").first().innerText()) === name, `${name}: connected over the API`);
+    ok((await page.locator(".callout-warn").count()) === 0, `${name}: nothing missing`, (await page.locator(".callout-warn").allInnerTexts()).join("; "));
+    await shot(`10-${name}`);
+    await nav("Health");
+    await page.getByText("What needs attention").waitFor();
+    if (host === "fgt80") ok(await page.getByText("HA member FG120GTK00000004 is out of sync").isVisible(), "8.0: HA difference found");
+    await nav("Path check");
+    await page.locator('input[name="src"]').fill(host === "fgt76" ? "10.0.20.9" : "10.0.10.25");
+    await page.locator('input[name="dst"]').fill("203.0.113.50");
+    if (host === "fgt76") await page.locator("main select").last().selectOption("guest");
+    await btn("Check").click();
+    ok(await page.getByText(host === "fgt76" ? "Allowed by policy 1 (guest-out)" : "Allowed by policy 1 (lan-out)").waitFor().then(() => true, () => false), `${name}: path check`);
+    await nav("Sessions");
+    await page.locator("main").getByRole("button", { name: /Load|Refresh|Apply|Search/ }).first().click();
+    await page.locator("main").getByText("10.0.10.20").first().waitFor();
+    const r = (await record(host)).requests;
+    const odd = r.filter((x) => !x.startsWith("GET ") && !x.startsWith("POST /api/v2/monitor/system/config/backup"));
+    ok(odd.length === 0, `${name}: only reads over the API`, odd.join("; "));
+  }
+  await page.locator(".sidebar").getByRole("button", { name: "Dashboard" }).click();
+  await page.waitForTimeout(500);
+  await shot("11-dashboard");
+
+  // ----- Offline file, backup, passphrase, lock
+  const chooser = page.waitForEvent("filechooser");
+  await btn("Open config file…").click();
+  await (await chooser).setFiles({ name: "demo.conf", mimeType: "text/plain", buffer: Buffer.from("#config-version=FGT60F-7.4.8-FW-build2795-250101:opmode=0:vdom=0:user=admin\nconfig system global\n    set hostname \"offline-demo\"\nend\n") });
+  await page.locator("h1", { hasText: "offline-demo" }).waitFor();
+  ok(true, "a config file opens in the browser version");
+  await page.locator(".sidebar").getByRole("button", { name: "Security" }).click();
+  const dl = page.waitForEvent("download");
+  await btn("Export backup for this server…").click();
+  ok((await dl).suggestedFilename() === "FortyCollect-backup.fcb", "encrypted backup downloads");
+  await page.locator('input[autocomplete="current-password"]').fill(PHRASE);
+  await page.locator('input[autocomplete="new-password"]').nth(0).fill(NEXT);
+  await page.locator('input[autocomplete="new-password"]').nth(1).fill(NEXT);
+  await btn("Change passphrase").click();
+  await page.getByText("The passphrase was changed.").waitFor();
+  await page.locator(".sidebar").getByRole("button", { name: "Audit log" }).click();
+  await page.waitForTimeout(500);
+  await shot("12-audit-log");
+  const audit = await page.locator("main").innerText();
+  ok(!audit.includes(PW) && !audit.includes(after.token), "no password or API key in the audit log");
+  await btn("Lock").click();
+  await page.getByText("Unlock FortyCollect").waitFor();
+  const left = await page.evaluate(() => JSON.stringify(localStorage) + document.documentElement.innerHTML);
+  ok(!left.includes(PW), "nothing secret left in the browser after locking");
+  await page.locator('input[type="password"]').fill(PHRASE);
+  await btn("Unlock").click();
+  await page.getByText("wrong passphrase").waitFor();
+  ok(true, "the old passphrase no longer works");
+  await page.locator('input[type="password"]').fill(NEXT);
+  await btn("Unlock").click();
+  await page.locator(".stree-cust").first().waitFor();
+  await page.waitForTimeout(500);
+  ok((await page.locator("main table tbody tr").count()) === 3, "all three FortiGates are still there after unlocking");
+  // Certificates stay accepted: one click on the list connects again.
+  await btn("Connect to all (3)").click();
+  await page.getByText("3/3").waitFor();
+  ok(true, "connect to all with the stored API keys");
+} catch (e) {
+  failed++;
+  console.log("FAIL", String(e).slice(0, 1500));
+  await shot("error").catch(() => undefined);
+}
+// The two refused passphrases and the locked session are expected 4xx answers.
+const odd = problems.filter((p) => !/status of 40[13]/.test(p));
+ok(odd.length === 0, "no errors in the browser console", odd.slice(0, 5).join(" | "));
+writeFileSync("/out/result.txt", failed ? `${failed} failed\n` : "all passed\n");
+console.log(failed ? `${failed} check(s) failed` : "All checks passed");
+await browser.close();
+process.exit(failed ? 1 : 0);

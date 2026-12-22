@@ -39,10 +39,10 @@ interface Props {
 /**
  * Offered after an SSH-only connect: create a read-only REST API user over SSH,
  * generate its key and store it encrypted in the vault. Shows the exact CLI and
- * its digest. Write mode is not needed because it only adds a read-only user.
+ * its digest; the button that sends them is the confirmation. Write mode is
+ * not needed because it only adds a read-only user.
  */
 export function ApiSetupModal({ staged, onClose }: Props) {
-  const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -74,7 +74,7 @@ export function ApiSetupModal({ staged, onClose }: Props) {
         <p>
           <b>{staged.target.label}</b> is connected over SSH only. REST is faster and gives sessions, clients, logs and
           Wi-Fi data. FortyCollect can create a read-only admin profile and an API user called <code>fortycollect</code>, generate its key and
-          store it encrypted in the vault. The key is never shown.
+          store it encrypted in the vault. The key is never shown. This is optional: everything below is exactly what is sent.
         </p>
         {staged.reason.startsWith("The API user") && <div className="callout callout-warn">{staged.reason}</div>}
         <dl className="kv">
@@ -84,7 +84,7 @@ export function ApiSetupModal({ staged, onClose }: Props) {
           <dd className="mono small">{staged.digest}</dd>
         </dl>
         <p className="muted">
-          These lines are typed one at a time. If FortiOS asks for the current administrator password, FortyCollect answers
+          These lines are typed one at a time, and FortyCollect stops at the first error. If FortiOS asks for the current administrator password, FortyCollect answers
           with the stored SSH password for {staged.target.ssh_username ?? "this user"}. The password is not shown or logged.
           Nothing else is sent.
         </p>
@@ -95,10 +95,6 @@ export function ApiSetupModal({ staged, onClose }: Props) {
           address, so add trusted hosts on the FortiGate later if you want to limit it.
           </span>
         </div>
-        <label className="check">
-          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} /> I have read the commands above
-          and want to send them.
-        </label>
         {error && <div className="callout callout-error">{error}</div>}
         <footer>
           <button className="btn" onClick={() => cancel(true)} disabled={busy}>
@@ -107,8 +103,8 @@ export function ApiSetupModal({ staged, onClose }: Props) {
           <button className="btn" onClick={() => cancel(false)} disabled={busy}>
             Not now
           </button>
-          <button className="btn btn-danger" onClick={confirm} disabled={!ack || busy}>
-            {busy ? "Creating…" : "Create API user and connect"}
+          <button className="btn btn-danger" onClick={confirm} disabled={busy}>
+            {busy ? "Sending…" : "Send these commands"}
           </button>
         </footer>
       </div>

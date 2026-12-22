@@ -1,0 +1,20 @@
+[package]
+name = "forty-app"
+description = "Application logic shared by the desktop app and the Docker server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forty-core = { path = "../forty-core" }
+forty-net = { path = "../forty-net" }
+tokio = { version = "1", features = ["sync", "net", "time"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

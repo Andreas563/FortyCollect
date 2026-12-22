@@ -9,6 +9,7 @@ pub mod error;
 pub mod fortios;
 pub mod guard;
 pub mod keystore;
+pub mod passphrase;
 pub mod revisions;
 pub mod vault;
 

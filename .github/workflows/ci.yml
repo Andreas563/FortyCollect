@@ -33,8 +33,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p forty-core -p forty-net
-      - run: cargo clippy -p forty-core -p forty-net --all-targets -- -D warnings
+      - run: cargo test -p forty-core -p forty-net -p forty-app
+      - run: cargo clippy -p forty-core -p forty-net -p forty-app --all-targets -- -D warnings
+      # The Docker server only runs on Linux.
+      - if: runner.os == 'Linux'
+        run: cargo test -p forty-server && cargo clippy -p forty-server --all-targets -- -D warnings
 
   frontend:
     name: Frontend type-check and build
@@ -58,3 +61,27 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+
+  docker:
+    name: Docker version against simulated FortiGates
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout does not
+      # handle, so check out with plain git.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+      - run: tests/e2e/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshots
+          path: tests/e2e/out
+          if-no-files-found: ignore

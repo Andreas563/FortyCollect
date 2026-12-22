@@ -18,7 +18,7 @@ async fn main() {
             println!("blocked: {:?}", s.read("execute reboot").await.err());
             let lines: Vec<String> = ["config system api-user", "edit \"fortycollect\"", "set accprofile \"fortycollect_ro\"", "next", "end", "execute api-user generate-key fortycollect"].map(String::from).to_vec();
             let pw = a.get(4).map(|s| s.as_str());
-            println!("interactive: {}", s.run_interactive(&lines, pw).await.unwrap_or_else(|e| e.to_string()));
+            println!("interactive: {}", s.run_script(&lines, 0, pw, forty_net::ssh::may_fail).await.map(|r| format!("{}\nstopped: {:?}", r.output, r.stopped)).unwrap_or_else(|e| e.to_string()));
             s.close().await;
         }
         Err(e) => println!("ERR {e:?}"),

@@ -34,12 +34,50 @@ fn results(v: &Value) -> &Value {
     v.get("results").unwrap_or(v)
 }
 
-fn arr(v: &Value) -> Vec<Value> {
+/// Results split by VDOM. A `vdom=*` query answers with an array of envelopes,
+/// one per VDOM; any other query with a single envelope.
+pub fn per_vdom(v: &Value) -> Vec<(Option<String>, &Value)> {
+    match v {
+        Value::Array(a) => a.iter().map(|e| (text(e, &["vdom"]), results(e))).collect(),
+        _ => vec![(None, results(v))],
+    }
+}
+
+pub fn arr(v: &Value) -> Vec<Value> {
     match v {
         Value::Array(a) => a.clone(),
         Value::Object(o) => o.values().cloned().collect(),
         _ => vec![],
     }
+}
+
+/// Input errors of one switch port from its statistics object.
+fn port_errors(s: &Value) -> Option<u64> {
+    let keys = ["crc-alignments", "rx-errors", "tx-errors", "fragments", "jabbers", "undersize"];
+    let found: Vec<f64> = keys.iter().filter_map(|k| num(s, &[k]).or_else(|| num(s, &[&k.replace('-', "_")]))).collect();
+    (!found.is_empty()).then(|| found.iter().sum::<f64>() as u64)
+}
+
+/// Seconds since an access point joined. `join_time_raw` is the moment it
+/// joined (epoch seconds), not a duration.
+fn joined_for(ap: &Value, now: i64) -> Option<u64> {
+    if let Some(j) = num(ap, &["join_time_raw"]).map(|x| x as i64).filter(|j| *j > 1_000_000_000) {
+        return u64::try_from(now - j).ok();
+    }
+    num(ap, &["uptime"]).map(|x| x as u64)
+}
+
+/// port2 before port10, and numbered ports before trunks.
+fn port_order(name: &str) -> (u32, String) {
+    let digits: String = name.strip_prefix("port").unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
+    (digits.parse().unwrap_or(u32::MAX), name.to_string())
+}
+
+/// Uptime from `web-ui/state`, which gives both times in milliseconds.
+fn uptime(r: &Value) -> Option<u64> {
+    let boot = num(r, &["utc_last_reboot"])?;
+    let now = num(r, &["snapshot_utc_time"])?;
+    (now >= boot && boot > 0.0).then(|| ((now - boot) / 1000.0) as u64)
 }
 
 pub struct Collected {
@@ -121,6 +159,10 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
         Err(e) => warnings.push(format!("Resource usage: {e}")),
     }
 
+    if let Ok(v) = rest.get("/api/v2/monitor/web-ui/state").await {
+        live.uptime_s = uptime(results(&v));
+    }
+
     // 4. HA peers.
     if snap.ha.is_some() {
         match rest.get("/api/v2/monitor/system/ha-peer").await {
@@ -130,7 +172,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
                         hostname: text(&p, &["hostname"]).unwrap_or_default(),
                         serial: text(&p, &["serial_no", "serial"]).unwrap_or_default(),
                         role: text(&p, &["role"]).unwrap_or_else(|| {
-                            if num(&p, &["is_manage_primary", "is_root_primary", "is_manage_master"]) == Some(1.0) { "primary".into() } else { "secondary".into() }
+                            if num(&p, &["is_manage_primary", "is_root_primary", "is_manage_master", "primary", "master"]) == Some(1.0) { "primary".into() } else { "secondary".into() }
                         }),
                         priority: num(&p, &["priority"]).map(|x| x as u32),
                     });
@@ -164,14 +206,19 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     }
 
     // 6. Policy hit counts.
-    match rest.get("/api/v2/monitor/firewall/policy").await {
+    // Policy ids repeat between VDOMs, so ask for all of them and match both.
+    let multi = snap.system.vdom_mode;
+    let all = if multi { "?vdom=*" } else { "" };
+    match rest.get(&format!("/api/v2/monitor/firewall/policy{all}")).await {
         Ok(v) => {
-            for p in arr(results(&v)) {
-                let Some(id) = num(&p, &["policyid"]).map(|x| x as u32) else { continue };
-                if let Some(pol) = snap.policies.iter_mut().find(|x| x.id == id) {
-                    pol.hit_count = num(&p, &["hit_count"]).map(|x| x as u64);
-                    pol.bytes = num(&p, &["bytes"]).map(|x| x as u64);
-                    pol.last_used = num(&p, &["last_used"]).map(|x| x as i64);
+            for (vdom, r) in per_vdom(&v) {
+                for p in arr(r) {
+                    let Some(id) = num(&p, &["policyid"]).map(|x| x as u32) else { continue };
+                    if let Some(pol) = snap.policies.iter_mut().find(|x| x.id == id && (!multi || x.vdom == vdom)) {
+                        pol.hit_count = num(&p, &["hit_count"]).map(|x| x as u64);
+                        pol.bytes = num(&p, &["bytes"]).map(|x| x as u64);
+                        pol.last_used = num(&p, &["last_used"]).map(|x| x as i64);
+                    }
                 }
             }
         }
@@ -179,9 +226,9 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     }
 
     // 7. FortiSwitches.
-    match rest.get("/api/v2/monitor/switch-controller/managed-switch/status").await {
+    match rest.get(&format!("/api/v2/monitor/switch-controller/managed-switch/status{all}")).await {
         Ok(v) => {
-            for w in arr(results(&v)) {
+            for w in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                 let id = text(&w, &["switch-id", "name", "serial"]).unwrap_or_default();
                 let serial = text(&w, &["serial"]).unwrap_or_else(|| id.clone());
                 let idx = match snap.switches.iter().position(|s| s.id == id || s.serial == serial) {
@@ -219,7 +266,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
                         port.peer_device = Some(fgt);
                         port.peer_is_fortigate = true;
                     }
-                    port.errors = num(&p, &["rx_errors", "crc_alignments"]).map(|x| x as u64);
+                    port.errors = num(&p, &["rx_errors", "crc_alignments"]).map(|x| x as u64).or_else(|| w.get("port_stats").and_then(|s| s.get(&pn)).and_then(port_errors));
                 }
                 if poe_used > 0.0 {
                     sw.poe_used_w = Some(poe_used);
@@ -231,10 +278,30 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
         Err(e) => warnings.push(format!("FortiSwitch status: {e}")),
     }
 
+    for s in &mut snap.switches {
+        s.ports.sort_by_key(|p| port_order(&p.name));
+    }
+
+    // Error counters are a separate call on releases that do not inline them.
+    if snap.switches.iter().any(|s| s.ports.iter().any(|p| p.link_up.is_some()) && s.ports.iter().all(|p| p.errors.is_none())) {
+        if let Ok(v) = rest.get(&format!("/api/v2/monitor/switch-controller/managed-switch/port-stats{all}")).await {
+            for w in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
+                let id = text(&w, &["switch-id", "switch_id", "serial"]).unwrap_or_default();
+                let Some(sw) = snap.switches.iter_mut().find(|s| s.id == id || s.serial == id) else { continue };
+                let stats = w.get("ports").or_else(|| w.get("port_stats")).cloned().unwrap_or(Value::Null);
+                for p in &mut sw.ports {
+                    if let Some(e) = stats.get(&p.name).and_then(port_errors) {
+                        p.errors = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
     // 8. FortiAPs.
-    match rest.get("/api/v2/monitor/wifi/managed_ap").await {
+    match rest.get(&format!("/api/v2/monitor/wifi/managed_ap{all}")).await {
         Ok(v) => {
-            for a in arr(results(&v)) {
+            for a in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                 let serial = text(&a, &["wtp_id", "serial"]).unwrap_or_default();
                 let idx = match snap.aps.iter().position(|x| x.serial == serial) {
                     Some(i) => i,
@@ -252,7 +319,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
                 let ap = &mut snap.aps[idx];
                 let st = text(&a, &["status", "state"]).unwrap_or_default().to_lowercase();
                 ap.online = Some(st == "connected" || st == "online" || st == "run");
-                ap.ip = text(&a, &["local_ipv4_addr", "connecting_from", "ip"]);
+                ap.ip = ["local_ipv4_addr", "connecting_from", "ip"].iter().find_map(|k| text(&a, &[k]).filter(|x| x != "0.0.0.0"));
                 ap.os_version = text(&a, &["os_version", "version"]);
                 ap.clients = num(&a, &["clients", "client_count", "sta_count"]).map(|x| x as u32);
                 ap.cpu_pct = num(&a, &["cpu_usage"]);
@@ -261,7 +328,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
                         ap.mem_pct = Some(100.0 - free / total * 100.0);
                     }
                 }
-                ap.uptime_s = num(&a, &["join_time_raw", "uptime"]).map(|x| x as u64);
+                ap.uptime_s = joined_for(&a, time::OffsetDateTime::now_utc().unix_timestamp());
                 ap.radios = a
                     .get("radio")
                     .map(arr)
@@ -293,9 +360,9 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
 
     // 9. IPsec.
     if !snap.vpns.is_empty() {
-        match rest.get("/api/v2/monitor/vpn/ipsec").await {
+        match rest.get(&format!("/api/v2/monitor/vpn/ipsec{all}")).await {
             Ok(v) => {
-                for t in arr(results(&v)) {
+                for t in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                     let Some(name) = text(&t, &["name"]) else { continue };
                     let up = t.get("proxyid").map(arr).unwrap_or_default().iter().any(|p| text(p, &["status"]).as_deref() == Some("up"));
                     if let Some(x) = snap.vpns.iter_mut().find(|x| x.name == name) {
@@ -310,4 +377,34 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     live.errors = warnings.clone();
     snap.live = Some(live);
     Ok(Collected { snapshot: snap, config, config_text, warnings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_time_and_error_fields() {
+        assert_eq!(joined_for(&json!({"join_time_raw": 1_700_000_000}), 1_700_003_600), Some(3600));
+        assert_eq!(joined_for(&json!({"uptime": 50}), 1_700_003_600), Some(50));
+        assert_eq!(uptime(&json!({"utc_last_reboot": 1_000_000, "snapshot_utc_time": 1_060_000})), Some(60));
+        assert_eq!(port_errors(&json!({"crc-alignments": 3, "rx-errors": 2, "rx-bytes": 99})), Some(5));
+        assert_eq!(port_errors(&json!({"rx-bytes": 99})), None);
+    }
+
+    #[test]
+    fn orders_ports() {
+        let mut p = vec!["trunk1", "port10", "port2", "port1"];
+        p.sort_by_key(|x| port_order(x));
+        assert_eq!(p, ["port1", "port2", "port10", "trunk1"]);
+    }
+
+    #[test]
+    fn splits_vdoms() {
+        let v = json!([{"vdom": "a", "results": [1]}, {"vdom": "b", "results": [2]}]);
+        let p = per_vdom(&v);
+        assert_eq!(p[1].0.as_deref(), Some("b"));
+        assert_eq!(per_vdom(&json!({"results": [1], "vdom": "root"})).len(), 1);
+    }
 }

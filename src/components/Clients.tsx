@@ -167,7 +167,7 @@ export function Clients({ v, label }: { v: SnapshotView; label: string }) {
     return (
       <div className="page">
         <h1>Clients</h1>
-        <div className="callout callout-warn">Clients are read live from the FortiGate. Open a FortiGate from Fleet (not a config file).</div>
+        <div className="callout callout-warn">Clients are read live from the FortiGate. Open a FortiGate from the Dashboard (not a config file).</div>
       </div>
     );
   }

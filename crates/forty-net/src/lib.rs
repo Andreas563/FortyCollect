@@ -1,14 +1,17 @@
 //! Network connectors for FortiGate: REST API (HTTPS) and SSH.
 //!
-//! Both pin the device identity on first use and refuse to talk to a device
-//! whose certificate or host key changed. Reads and writes are separated: the
+//! Both only talk to the exact certificate or host key that is pinned, and
+//! report any other identity to the caller. The app accepts new and changed
+//! identities automatically and writes each one to the audit log. Reads and writes are separated: the
 //! read paths reject anything the guard does not classify as a read, and the
 //! write paths are only called with actions released by the guard.
 
 pub mod clients;
 pub mod collect;
+pub mod health;
 pub mod lldp;
 pub mod logs;
+pub mod pathcheck;
 pub mod rest;
 pub mod sessions;
 pub mod ssh;

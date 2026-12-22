@@ -9,11 +9,13 @@ interface Props {
   onStaged: (s: StagedWrite) => void;
   sel: Sel;
   setSel: (s: Sel) => void;
+  /** Open the form that adds a FortiGate to this customer and site. */
+  onAdd: (customer: string, site: string) => void;
   /** Connect to a FortiGate (read-only) and open it. */
   onConnect: (d: DeviceSummary) => void;
 }
 
-export function Inventory({ data, reload, onStaged, sel, setSel, onConnect }: Props) {
+export function Inventory({ data, reload, onStaged, sel, setSel, onAdd, onConnect }: Props) {
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -41,12 +43,12 @@ export function Inventory({ data, reload, onStaged, sel, setSel, onConnect }: Pr
         <div className="card">
           <h2>Customers</h2>
           <p className="muted small">
-            {data.length} customers · {counts.sites} sites · {counts.devices} FortiGates. Credentials are encrypted on this PC and never shown again after you
+            {data.length} customers · {counts.sites} sites · {counts.devices} FortiGates. Credentials are stored encrypted and never shown again after you
             save them.
           </p>
           <div className="row">
             <input placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
-            <AddChild label="+ Customer" onAdd={(n) => run(async () => { const id = await api.customerAdd(n); const siteId = await api.siteAdd(id, "Main"); setSel({ kind: "new-device", siteId }); })} />
+            <AddChild label="+ Customer" onAdd={(n) => run(async () => { const id = await api.customerAdd(n); await api.siteAdd(id, "Main site"); onAdd(n, "Main site"); })} />
           </div>
           <table className="table" style={{ marginTop: 12 }}>
             <tbody>
@@ -70,7 +72,7 @@ export function Inventory({ data, reload, onStaged, sel, setSel, onConnect }: Pr
               ← All customers
             </button>
           </div>
-          <Detail data={data} sel={sel} setSel={setSel} run={run} onStaged={onStaged} onConnect={onConnect} />
+          <Detail data={data} sel={sel} setSel={setSel} run={run} onStaged={onStaged} onAdd={onAdd} onConnect={onConnect} />
         </>
       )}
     </div>
@@ -83,6 +85,7 @@ function Detail({
   setSel,
   run,
   onStaged,
+  onAdd,
   onConnect,
 }: {
   data: CustomerSummary[];
@@ -90,6 +93,7 @@ function Detail({
   setSel: (s: Sel) => void;
   run: (f: () => Promise<unknown>) => Promise<void>;
   onStaged: (s: StagedWrite) => void;
+  onAdd: (customer: string, site: string) => void;
   onConnect: (d: DeviceSummary) => void;
 }) {
   if (sel.kind === "customer") {
@@ -112,7 +116,7 @@ function Detail({
             ))}
             <AddChild label="+ Site" onAdd={(n) => run(() => api.siteAdd(c.id, n))} />
             {c.sites.map((s) => (
-              <button key={s.id} className="btn" onClick={() => setSel({ kind: "new-device", siteId: s.id })}>
+              <button key={s.id} className="btn" onClick={() => onAdd(c.name, s.name)}>
                 + FortiGate{c.sites.length > 1 ? ` in ${s.name}` : ""}
               </button>
             ))}
@@ -122,8 +126,9 @@ function Detail({
     );
   }
   if (sel.kind === "site") {
-    const s = data.flatMap((c) => c.sites).find((x) => x.id === sel.id);
-    if (!s) return null;
+    const c = data.find((x) => x.sites.some((y) => y.id === sel.id));
+    const s = c?.sites.find((x) => x.id === sel.id);
+    if (!c || !s) return null;
     return (
       <NamedEntity
         title="Site"
@@ -133,50 +138,11 @@ function Detail({
         onDelete={() => run(async () => { await api.siteDelete(s.id); setSel({ kind: "none" }); })}
         deleteWarning={`Delete site ${s.name} with ${s.devices.length} FortiGate(s) and their credentials?`}
         extra={
-          <button className="btn" onClick={() => setSel({ kind: "new-device", siteId: s.id })}>
+          <button className="btn" onClick={() => onAdd(c.name, s.name)}>
             + FortiGate
           </button>
         }
       />
-    );
-  }
-  if (sel.kind === "new-device") {
-    const where = data.flatMap((c) => c.sites.map((s) => ({ c, s }))).find((x) => x.s.id === sel.siteId);
-    return (
-      <>
-        {where && (
-          <p className="muted">
-            Adding to <b>{where.c.name}</b>
-            {where.c.sites.length > 1 ? ` / ${where.s.name}` : ""}. After saving, FortyCollect connects read-only and asks you to confirm the FortiGate's
-            certificate fingerprint.
-          </p>
-        )}
-        <DeviceForm
-          key="new"
-          onSave={(input) =>
-            run(async () => {
-              const id = await api.deviceAdd(sel.siteId, input);
-              setSel({ kind: "device", id, siteId: sel.siteId });
-              const d: DeviceSummary = {
-                id,
-                name: input.name,
-                host: input.host,
-                api_port: input.api_port ?? 443,
-                ssh_port: input.ssh_port ?? 22,
-                vdom: input.vdom || null,
-                notes: input.notes ?? "",
-                ssh_username: input.ssh_username || null,
-                has_api_token: !!input.api_token,
-                has_ssh_password: !!input.ssh_password,
-                has_ssh_key: !!input.ssh_private_key,
-                tls_fingerprint: null,
-                ssh_host_key: null,
-              };
-              if (d.has_api_token || (d.ssh_username && (d.has_ssh_password || d.has_ssh_key))) onConnect(d);
-            })
-          }
-        />
-      </>
     );
   }
   if (sel.kind === "device") {
@@ -206,7 +172,7 @@ function Detail({
     <div className="empty">
       <img src="/logo.svg" alt="" width={72} height={72} />
       <h2>Select a customer, site or FortiGate</h2>
-      <p className="muted">Credentials are encrypted on this PC and never shown again after you save them.</p>
+      <p className="muted">Credentials are stored encrypted and never shown again after you save them.</p>
     </div>
   );
 }
@@ -291,15 +257,15 @@ function SecretField({ label, stored, value, onChange, multiline }: { label: str
   );
 }
 
-function DeviceForm({ device, onSave, onDelete }: { device?: DeviceSummary; onSave: (i: DeviceInput) => void; onDelete?: () => void }) {
+function DeviceForm({ device, onSave, onDelete }: { device: DeviceSummary; onSave: (i: DeviceInput) => void; onDelete: () => void }) {
   const [f, setF] = useState<DeviceInput>({
-    name: device?.name ?? "",
-    host: device?.host ?? "",
-    api_port: device?.api_port ?? 443,
-    ssh_port: device?.ssh_port ?? 22,
-    vdom: device?.vdom ?? "",
-    notes: device?.notes ?? "",
-    ssh_username: device?.ssh_username ?? "",
+    name: device.name,
+    host: device.host,
+    api_port: device.api_port,
+    ssh_port: device.ssh_port,
+    vdom: device.vdom ?? "",
+    notes: device.notes,
+    ssh_username: device.ssh_username ?? "",
   });
   const [confirmDel, setConfirmDel] = useState(false);
   const set = <K extends keyof DeviceInput>(k: K, v: DeviceInput[K]) => setF((p) => ({ ...p, [k]: v }));
@@ -312,7 +278,7 @@ function DeviceForm({ device, onSave, onDelete }: { device?: DeviceSummary; onSa
 
   return (
     <div className="card">
-      <h2>{device ? device.name : "New FortiGate"}</h2>
+      <h2>{device.name}</h2>
       <div className="grid2">
         <label className="field"><span>Name</span><input value={f.name} onChange={(e) => set("name", e.target.value)} /></label>
         <label className="field"><span>Host / IP</span><input value={f.host} onChange={(e) => set("host", e.target.value)} placeholder="fw01.example.net or 10.0.0.1" /></label>
@@ -321,23 +287,20 @@ function DeviceForm({ device, onSave, onDelete }: { device?: DeviceSummary; onSa
         <label className="field"><span>VDOM (optional)</span><input value={f.vdom} onChange={(e) => set("vdom", e.target.value)} placeholder="root" /></label>
         <label className="field"><span>SSH username</span><input value={f.ssh_username} onChange={(e) => set("ssh_username", e.target.value)} autoComplete="off" /></label>
       </div>
-      <SecretField label="REST API token" stored={!!device?.has_api_token} value={f.api_token} onChange={(v) => set("api_token", v)} />
-      <SecretField label="SSH password" stored={!!device?.has_ssh_password} value={f.ssh_password} onChange={(v) => set("ssh_password", v)} />
-      <SecretField label="SSH private key (OpenSSH PEM)" stored={!!device?.has_ssh_key} value={f.ssh_private_key} onChange={(v) => set("ssh_private_key", v)} multiline />
+      <SecretField label="REST API token" stored={!!device.has_api_token} value={f.api_token} onChange={(v) => set("api_token", v)} />
+      <SecretField label="SSH password" stored={!!device.has_ssh_password} value={f.ssh_password} onChange={(v) => set("ssh_password", v)} />
+      <SecretField label="SSH private key (OpenSSH PEM)" stored={!!device.has_ssh_key} value={f.ssh_private_key} onChange={(v) => set("ssh_private_key", v)} multiline />
       <label className="field"><span>Notes</span><textarea rows={2} value={f.notes} onChange={(e) => set("notes", e.target.value)} /></label>
-      {device && (
-        <p className="muted small">
-          HTTPS certificate pin: {device.tls_fingerprint ?? "not pinned yet (pinned on first connect)"} · SSH host key: {device.ssh_host_key ?? "not pinned yet"}
-        </p>
-      )}
-      <p className="muted small">Tip: create a REST API admin with a read-only profile (System › Administrators › Create new › REST API Admin) and paste its token here. Pushing changes uses SSH, so add an SSH login too if you want to push.</p>
+      <p className="muted small">
+        HTTPS certificate: {device.tls_fingerprint ?? "learned on the first connect"} · SSH host key: {device.ssh_host_key ?? "learned on the first connect"}
+      </p>
+      <p className="muted small">Right-click the FortiGate in the list and choose "Set up REST API user" to create a read-only API key in one step. Pushing changes uses the SSH login.</p>
       <div className="row">
         <button className="btn btn-primary" onClick={save} disabled={!f.name.trim() || !f.host.trim()}>
-          {device ? "Save" : "Add FortiGate"}
+          Save
         </button>
         <span className="grow" />
-        {onDelete &&
-          (confirmDel ? (
+        {confirmDel ? (
             <span className="row">
               <span className="small">Delete this FortiGate and its credentials?</span>
               <button className="btn btn-danger btn-small" onClick={onDelete}>Delete</button>
@@ -345,7 +308,7 @@ function DeviceForm({ device, onSave, onDelete }: { device?: DeviceSummary; onSa
             </span>
           ) : (
             <button className="btn btn-ghost" onClick={() => setConfirmDel(true)}>Delete…</button>
-          ))}
+          )}
       </div>
     </div>
   );

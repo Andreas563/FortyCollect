@@ -2,15 +2,19 @@
 
 # FortyCollect
 
-A desktop app for network engineers who look after FortiGates (FortiOS 7.4 and later). It gives an overview of configuration, FortiSwitch topology, FortiAP performance and security posture, and helps with troubleshooting and best-practice cleanup.
+An app for network engineers who look after FortiGates (FortiOS 7.4 and later). It gives an overview of configuration, FortiSwitch topology, FortiAP performance and security posture, and helps with troubleshooting and best-practice cleanup.
 
 **Read-only by default.** Changes can be sent, but only after a pop-up shows exactly what will be sent and you confirm it with write mode on.
 
-Runs locally on Windows and macOS. Built with [Tauri 2](https://v2.tauri.app) (Rust backend, React + TypeScript UI).
+Runs locally on Windows, or in [Docker](#docker) on a server of your own. Built with [Tauri 2](https://v2.tauri.app) (Rust backend, React + TypeScript UI).
 
 ## Features
 
-* **Fleet view** for many customers and sites (tested layout for 100+ FortiGates): collect all with one click, six devices at a time.
+* **Setup in two clicks**: type the address and login and press Connect. FortyCollect reads name, version, ports and configuration, then shows the exact commands that create a read-only API user. Press Send and it switches to the API.
+* **Dashboard** for many customers and sites (tested layout for 100+ FortiGates): collect all with one click, six devices at a time.
+* **Health**: SD-WAN quality, licences, certificates, HA synchronisation, BGP and OSPF neighbours, hardware sensors and unknown access points, with what needs attention first.
+* **Path check**: which route and policy a connection would use, and why it is blocked. The FortiGate does the lookup; no traffic is generated.
+* **Firmware & upgrade**: known vulnerabilities and whether this configuration is exposed, support dates, and what a newer release changes for this configuration. Works offline; the page shows the date of its data.
 * **Offline config analysis**: open a FortiGate backup or `show` output and get the same overview and findings without connecting.
 * **Overview**: system, HA, routing, SD-WAN, VPN, firewall objects, interfaces, and live CPU, memory and sessions.
 * **Switch topology**: FortiGate → FortiSwitch tree from live FortiLink/ISL data, per-port view (link, PoE, VLANs, peers) and suggestions (single uplinks, PoE budget, firmware drift, offline switches).
@@ -27,18 +31,38 @@ Runs locally on Windows and macOS. Built with [Tauri 2](https://v2.tauri.app) (R
 
 ## Security model
 
-* **No master password.** A random 256-bit root key is created on first start and stored in the OS key store: Windows Credential Manager (protected with DPAPI and bound to your Windows account) or the macOS login Keychain. Other users on the PC cannot read it.
+* **No master password on the desktop.** A random 256-bit root key is created on first start and stored in Windows Credential Manager (protected with DPAPI and bound to your Windows account). Other users on the PC cannot read it. The Docker version has no such key store and wraps the root key with your passphrase (Argon2id).
 * **Encrypted vault.** Customers, sites, FortiGates and their credentials live in `vault.fcv` in the app data folder. It is AES-256-GCM encrypted. Every save uses a new data key, which is wrapped with a **hybrid X25519 + ML-KEM-768** (FIPS 203) key exchange and HKDF-SHA256, so unwrapping requires breaking both the classical and the post-quantum algorithm.
 * **Secrets never return to the UI.** Passwords, API tokens and SSH keys go into Rust and stay there. The UI only sees "stored" flags.
-* **Read-only guard in Rust.** REST `GET` and an allow-list of CLI reads (`get`, `show`, and specific `diagnose` / `execute` commands) are reads. Everything else is a write and must be *staged*. Rust renders the exact HTTP request or CLI text and its SHA-256. It is released only if write mode is on (time-limited, max 8 hours), the item has not expired (5 minutes), and the UI confirms with the digest of the text it showed. The connector then sends the stored action, so nothing can change in between.
+* **Read-only guard in Rust.** REST `GET` and an allow-list of CLI reads (`get`, `show`, and specific `diagnose` / `execute` commands) are reads. Everything else is a write and must be *staged*. Rust renders the exact HTTP request or CLI text and its SHA-256. It is released only if write mode is on (time-limited, max 8 hours), the item has not expired (5 minutes), and the UI confirms with the digest of the text it showed. The connector then sends the stored action, so nothing can change in between. Creating the read-only API user is the one write that does not need write mode; it goes through the same pop-up, and nothing else can take that route.
+* **Line by line.** CLI changes are typed one line at a time and stop at the first line FortiOS rejects. Questions from FortiOS are never answered unless the answer was in the pop-up; only the request for the current administrator password is answered, with the stored one.
 * **Audit log.** Every write-mode change and every staged, confirmed, cancelled or rejected write is appended to `audit.fcl`: encrypted and hash-chained, so removed or edited entries are detected.
 * **Locked-down web view.** Strict CSP, frozen prototypes, and only Tauri's core permissions. The web view has no shell, file system or HTTP access; all device and file I/O happens in Rust.
 * **Backups.** Export an encrypted backup for this PC, or for another PC by pasting its public key (also hybrid post-quantum).
-* **Device identity pinning**: the FortiGate HTTPS certificate and SSH host key are shown for approval on first connect and pinned. A changed identity blocks the connection with a warning.
+* **Device identity**: the HTTPS certificate and SSH host key are stored on first connect. New and changed ones are accepted automatically; a change shows a notice and is written to the audit log.
 * **Post-quantum TLS where available**: HTTPS uses rustls with aws-lc-rs, which offers the hybrid X25519MLKEM768 key exchange first. FortiOS uses it if the firmware supports it, otherwise a classical group.
 * **Live data stays in memory**: collected snapshots are never written to disk.
 
-Data folder: `%APPDATA%\dk.fortycollect.app\` on Windows, `~/Library/Application Support/dk.fortycollect.app/` on macOS.
+Data folder: `%APPDATA%\dk.fortycollect.app\` on Windows, the volume `fortycollect_data` in Docker.
+
+## Docker
+
+```sh
+docker compose up -d --build
+```
+
+Open <http://localhost:8088> and choose a passphrase. It cannot be recovered.
+
+The port is only published on the machine itself. From another PC, open a tunnel and use the same address:
+
+```sh
+ssh -N -L 8088:127.0.0.1:8088 user@server
+```
+
+* The container runs without root, capabilities or a writable file system, and its image has no shell.
+* The vault is locked until someone signs in. It locks again with **Lock**, an hour after the last tab was closed, after 12 hours, and when the container restarts.
+* Do not publish the port on the internet. Behind your own HTTPS proxy, set `FORTY_ALLOWED_HOSTS=name.example.com` and `FORTY_SECURE_COOKIE=1`.
+* Back up the volume, or use **Security > Export backup**. A backup can be made for the desktop app too, and the other way round.
 
 ## Develop
 
@@ -47,15 +71,27 @@ Requirements: Rust (stable), Node.js 22, and the [Tauri prerequisites](https://v
 ```sh
 npm ci
 npm run tauri dev          # run the app
-cargo test -p forty-core   # crypto, vault, guard and audit tests
-npm run tauri build        # build installers for your OS
+cargo test                 # crypto, vault, guard, FortiOS and app tests
+npm run tauri build        # build the installers
 ```
+
+Without installing anything: `docker/dev.sh cargo test -p forty-core` runs a command in a container with the tools.
+
+`tests/e2e/run.sh` starts the Docker version with three simulated FortiGates (7.4, 7.6 with VDOMs, 8.0 with HA) and a real browser, and compares what the FortiGates received with what the pop-ups showed.
+
+| Folder | What |
+| --- | --- |
+| `crates/forty-core` | vault, crypto, guard, audit log, FortiOS configuration and checks |
+| `crates/forty-net` | REST and SSH |
+| `crates/forty-app` | everything the UI can call, shared by both versions |
+| `src-tauri` | desktop app |
+| `crates/forty-server` | Docker version |
 
 ## Installers
 
-The **Build installers** GitHub Actions workflow produces four zip files: Windows installer (NSIS setup + MSI), Windows portable (`FortyCollect.exe`), macOS installer (universal DMG) and macOS portable (`FortyCollect.app`). Run it from the Actions tab, or push a `v*` tag to also create a draft release.
+The **Build installers** GitHub Actions workflow produces two zip files with the version in their names: Windows installer (NSIS setup + MSI) and Windows portable. Run it from the Actions tab, or push a `v*` tag to also create a draft release.
 
-The installers are not code-signed yet, so Windows SmartScreen and macOS Gatekeeper will warn on first launch. Signing can be added to the workflow once certificates are available.
+The installers are not code-signed yet, so Windows SmartScreen will warn on first launch. Signing can be added to the workflow once a certificate is available.
 
 ## Never commit customer data
 

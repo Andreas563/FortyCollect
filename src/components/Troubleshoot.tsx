@@ -164,6 +164,7 @@ const PLAYBOOKS: { title: string; steps: { text: string; cmd?: string }[] }[] = 
   {
     title: "A user can't reach a website or server",
     steps: [
+      { text: "Start with Path check in the menu: it asks the FortiGate which route and policy the traffic would use." },
       { text: "Is there a route to the destination?", cmd: "get router info routing-table all" },
       { text: "Do sessions from the user exist? Use the Sessions view with the user's IP as source." },
       { text: "Can the FortiGate itself reach the destination?", cmd: "execute ping 8.8.8.8" },
@@ -228,7 +229,7 @@ export function Troubleshoot({ v, label }: { v: SnapshotView; label: string }) {
     return (
       <div className="page">
         <h1>Troubleshoot</h1>
-        <div className="callout callout-warn">Troubleshooting runs commands on a FortiGate. Open a FortiGate from the Fleet view (not a config file).</div>
+        <div className="callout callout-warn">Troubleshooting runs commands on a FortiGate. Open a FortiGate from the Dashboard (not a config file).</div>
       </div>
     );
   }
@@ -376,8 +377,8 @@ export function Troubleshoot({ v, label }: { v: SnapshotView; label: string }) {
               <pre className="payload output">{o.text.trim() ? o.text : "(the command printed nothing)"}</pre>
               {/Unknown action|command parse error|Command fail/i.test(o.text) && (
                 <div className="callout callout-warn small">
-                  FortiOS rejected this command. It may be named differently on FortiOS {s.system.version ?? "this version"}; try <code>?</code> after the
-                  first words (for example <code>{o.cmd.split(" ").slice(0, 2).join(" ")} ?</code>) to list what this release accepts.
+                  FortiOS rejected this command. It may be named differently on FortiOS {s.system.version ?? "this version"}, or need a VDOM. The CLI
+                  reference for this release lists what it accepts.
                 </div>
               )}
             </div>

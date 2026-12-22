@@ -1,6 +1,6 @@
-// Typed wrappers around the Rust commands. The web view has no other way to
-// reach the network, the file system or the vault.
-import { invoke } from "@tauri-apps/api/core";
+// Typed wrappers around the Rust commands. The UI has no other way to reach
+// the FortiGates, the file system or the vault.
+import { backupExport, backupImport, call, configImport } from "./transport";
 
 export type Mode = { mode: "read_only" } | { mode: "write_armed"; until: string };
 
@@ -16,6 +16,7 @@ export interface AppInfo {
   fingerprint: string;
   crypto_suite: string;
   mode: Mode;
+  shell: "desktop" | "server";
 }
 
 export interface DeviceSummary {
@@ -133,31 +134,31 @@ export interface AuditReport {
 }
 
 export const api = {
-  appInfo: () => invoke<AppInfo>("app_info"),
-  vaultList: () => invoke<CustomerSummary[]>("vault_list"),
-  customerAdd: (name: string, notes = "") => invoke<string>("customer_add", { name, notes }),
-  customerUpdate: (id: string, name: string, notes = "") => invoke<void>("customer_update", { id, name, notes }),
-  customerDelete: (id: string) => invoke<void>("customer_delete", { id }),
-  siteAdd: (customerId: string, name: string, notes = "") => invoke<string>("site_add", { customerId, name, notes }),
-  siteUpdate: (id: string, name: string, notes = "") => invoke<void>("site_update", { id, name, notes }),
-  siteDelete: (id: string) => invoke<void>("site_delete", { id }),
-  deviceAdd: (siteId: string, input: DeviceInput) => invoke<string>("device_add", { siteId, input }),
-  deviceUpdate: (id: string, input: DeviceInput) => invoke<void>("device_update", { id, input }),
-  deviceDelete: (id: string) => invoke<void>("device_delete", { id }),
-  backupExport: (recipient?: HybridPublicKey) => invoke<string | null>("backup_export", { recipient: recipient ?? null }),
-  backupImport: () => invoke<boolean>("backup_import"),
-  guardMode: () => invoke<Mode>("guard_mode"),
-  guardArm: (minutes: number) => invoke<Mode>("guard_arm", { minutes }),
-  guardDisarm: () => invoke<Mode>("guard_disarm"),
-  cliClassify: (line: string) => invoke<CliClass>("cli_classify", { line }),
-  writePending: () => invoke<StagedWrite[]>("write_pending"),
+  appInfo: () => call<AppInfo>("app_info"),
+  vaultList: () => call<CustomerSummary[]>("vault_list"),
+  customerAdd: (name: string, notes = "") => call<string>("customer_add", { name, notes }),
+  customerUpdate: (id: string, name: string, notes = "") => call<void>("customer_update", { id, name, notes }),
+  customerDelete: (id: string) => call<void>("customer_delete", { id }),
+  siteAdd: (customerId: string, name: string, notes = "") => call<string>("site_add", { customerId, name, notes }),
+  siteUpdate: (id: string, name: string, notes = "") => call<void>("site_update", { id, name, notes }),
+  siteDelete: (id: string) => call<void>("site_delete", { id }),
+  deviceAdd: (siteId: string, input: DeviceInput) => call<string>("device_add", { siteId, input }),
+  deviceUpdate: (id: string, input: DeviceInput) => call<void>("device_update", { id, input }),
+  deviceDelete: (id: string) => call<void>("device_delete", { id }),
+  backupExport,
+  backupImport,
+  guardMode: () => call<Mode>("guard_mode"),
+  guardArm: (minutes: number) => call<Mode>("guard_arm", { minutes }),
+  guardDisarm: () => call<Mode>("guard_disarm"),
+  cliClassify: (line: string) => call<CliClass>("cli_classify", { line }),
+  writePending: () => call<StagedWrite[]>("write_pending"),
   writeStage: (deviceId: string, action: WriteAction, reason: string) =>
-    invoke<StagedWrite>("write_stage", { deviceId, action, reason }),
-  writeCancel: (id: string) => invoke<void>("write_cancel", { id }),
-  writeConfirm: (id: string, digest: string) => invoke<SendOutcome>("write_confirm", { id, digest }),
-  draftsGet: () => invoke<Draft[]>("drafts_get"),
-  draftsSet: (drafts: Draft[]) => invoke<void>("drafts_set", { drafts }),
-  auditRead: () => invoke<AuditReport>("audit_read"),
+    call<StagedWrite>("write_stage", { deviceId, action, reason }),
+  writeCancel: (id: string) => call<void>("write_cancel", { id }),
+  writeConfirm: (id: string, digest: string) => call<SendOutcome>("write_confirm", { id, digest }),
+  draftsGet: () => call<Draft[]>("drafts_get"),
+  draftsSet: (drafts: Draft[]) => call<void>("drafts_set", { drafts }),
+  auditRead: () => call<AuditReport>("audit_read"),
 };
 
 export function errText(e: unknown): string {
@@ -183,6 +184,29 @@ export interface Report {
   score: number;
   counts: Partial<Record<Severity, number>>;
   findings: Finding[];
+  firmware: FirmwareReport;
+}
+
+/** Offline advice about the firmware. `data_date` says how old the tables are. */
+export interface FirmwareReport {
+  data_date: string;
+  version: string | null;
+  latest_in_train: string | null;
+  behind: boolean;
+  engineering_support_until: string | null;
+  support_until: string | null;
+  vulnerabilities: {
+    cve: string;
+    advisory: string;
+    title: string;
+    severity: Severity;
+    exploited: boolean;
+    fixed_in: string | null;
+    /** Is the feature it needs in use? null = unknown. */
+    applies: boolean | null;
+    condition: string;
+  }[];
+  upgrade_notes: { from: string; severity: Severity; title: string; detail: string }[];
 }
 
 export interface Interface {
@@ -206,6 +230,7 @@ export interface Interface {
   tx_bytes: number | null;
   rx_errors: number | null;
   tx_errors: number | null;
+  dhcp_snooping: boolean;
 }
 
 export interface Policy {
@@ -232,6 +257,8 @@ export interface Policy {
   hit_count: number | null;
   bytes: number | null;
   last_used: number | null;
+  /** Source, destination or service is negated. */
+  negated: boolean;
 }
 
 export interface SwitchPort {
@@ -250,6 +277,8 @@ export interface SwitchPort {
   peer_device: string | null;
   peer_is_fortigate: boolean;
   errors: number | null;
+  loop_guard: boolean;
+  bpdu_guard: boolean;
 }
 
 export interface Switch {
@@ -332,6 +361,8 @@ export interface Snapshot {
     override_enabled: boolean;
     priority: number;
     mgmt_interfaces: boolean;
+    encryption: boolean;
+    authentication: boolean;
   } | null;
   interfaces: Interface[];
   policies: Policy[];
@@ -339,7 +370,7 @@ export interface Snapshot {
   aps: AccessPoint[];
   ssids: { name: string; ssid: string; security: string; pmf: string; broadcast: boolean; local_bridging: boolean; radius_mac_auth: boolean }[];
   ap_profiles: { name: string; platform: string | null; radios: Radio[] }[];
-  vpns: { name: string; interface: string | null; remote_gw: string | null; ike_version: number; proposals: string[]; dhgrp: string[]; kind: string; dpd: string; up: boolean | null }[];
+  vpns: { name: string; interface: string | null; remote_gw: string | null; ike_version: number; proposals: string[]; dhgrp: string[]; kind: string; dpd: string; up: boolean | null; pqc: boolean }[];
   sdwan: { enabled: boolean; members: string[]; health_checks: string[]; rules: number } | null;
   routing: { static_routes: number; default_routes: number; bgp_as: string | null; bgp_neighbors: number; ospf_areas: string[] };
   objects: { addresses: number; address_groups: number; services: number; service_groups: number; vips: number; ippools: number };
@@ -366,6 +397,7 @@ export interface ObjectNames {
   address_groups: NamedRef[];
   services: NamedRef[];
   service_groups: NamedRef[];
+  vips: NamedRef[];
   schedules: NamedRef[];
   switch_vlans: NamedRef[];
   port_security_policies: NamedRef[];
@@ -522,25 +554,82 @@ export interface LldpReport {
   errors: string[];
 }
 
+export interface PathQuery {
+  src: string;
+  dst: string;
+  dport: number | null;
+  protocol: "tcp" | "udp" | "icmp";
+  srcintf: string | null;
+  vdom: string | null;
+}
+
+export interface PathRoute {
+  network: string | null;
+  gateway: string | null;
+  interface: string | null;
+}
+
+export interface PathReport {
+  verdict: "allowed" | "blocked" | "unknown";
+  headline: string;
+  src_route: PathRoute | null;
+  dst_route: PathRoute | null;
+  srcintf: string | null;
+  policy_id: number | null;
+  policy_name: string | null;
+  vdom: string | null;
+  notes: string[];
+  steps: string[];
+  errors: string[];
+}
+
+export interface HealthReport {
+  sdwan: { vdom: string | null; check: string; member: string; status: string; latency_ms: number | null; jitter_ms: number | null; loss_pct: number | null; sla_met: number | null }[];
+  licences: { name: string; status: string; expires: number | null }[];
+  certificates: { vdom: string | null; name: string; kind: string; source: string; expires: number | null; key: string }[];
+  ha: { serial: string; primary: boolean; differs: string[] }[];
+  neighbours: { vdom: string | null; protocol: string; ip: string; state: string; up: boolean }[];
+  sensors: { name: string; kind: string; value: number | null; alarm: boolean }[];
+  rogue_aps: { ssid: string; bssid: string; channel: number | null; signal_dbm: number | null; security: string; on_wire: boolean; detected_by: string }[];
+  hints: { severity: Severity; title: string; detail: string }[];
+  errors: string[];
+}
+
+/** The short setup form. The device's name and ports are read from the device. */
+export interface QuickInput {
+  address: string;
+  username: string;
+  password: string;
+  private_key: string;
+  api_token: string;
+  customer: string;
+  site: string;
+  ssh_port: number | null;
+  vdom: string | null;
+}
+
 export const net = {
-  snapshotList: () => invoke<SnapshotListItem[]>("snapshot_list"),
-  snapshotGet: (id: string) => invoke<SnapshotView>("snapshot_get", { id }),
-  snapshotRemove: (id: string) => invoke<void>("snapshot_remove", { id }),
-  configImport: () => invoke<string | null>("config_import"),
-  deviceCollect: (deviceId: string, note?: string) => invoke<CollectOutcome>("device_collect", { deviceId, note: note ?? null }),
-  deviceDiagnose: (deviceId: string) => invoke<string>("device_diagnose", { deviceId }),
-  revisionsList: (deviceId: string) => invoke<RevisionMeta[]>("revisions_list", { deviceId }),
-  revisionDiff: (deviceId: string, from: string, to: string) => invoke<SectionDiff[]>("revision_diff", { deviceId, from, to }),
-  revisionText: (deviceId: string, id: string) => invoke<string>("revision_text", { deviceId, id }),
-  deviceTrust: (deviceId: string, channel: string, fingerprint: string) => invoke<void>("device_trust", { deviceId, channel, fingerprint }),
-  deviceUntrust: (deviceId: string, channel: string) => invoke<void>("device_untrust", { deviceId, channel }),
-  sessionsFetch: (deviceId: string, filter: SessionFilter) => invoke<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
-  cliRead: (deviceId: string, command: string) => invoke<CliOutcome>("cli_read", { deviceId, command }),
-  clientsFetch: (deviceId: string) => invoke<Fetched<ClientsReport>>("clients_fetch", { deviceId }),
-  logsFetch: (deviceId: string, query: LogQuery) => invoke<Fetched<LogPage>>("logs_fetch", { deviceId, query }),
-  lldpCheck: (deviceId: string) => invoke<Fetched<LldpReport>>("lldp_check", { deviceId }),
-  apiSetupStage: (deviceId: string) => invoke<StagedWrite>("api_setup_stage", { deviceId }),
-  apiSetupConfirm: (id: string, digest: string) => invoke<ApiSetupOutcome>("api_setup_confirm", { id, digest }),
+  quickConnect: (input: QuickInput) => call<string>("quick_connect", { input }),
+  pathCheck: (deviceId: string, query: PathQuery) => call<Fetched<PathReport>>("path_check", { deviceId, query }),
+  healthFetch: (deviceId: string) => call<Fetched<HealthReport>>("health_fetch", { deviceId }),
+  snapshotList: () => call<SnapshotListItem[]>("snapshot_list"),
+  snapshotGet: (id: string) => call<SnapshotView>("snapshot_get", { id }),
+  snapshotRemove: (id: string) => call<void>("snapshot_remove", { id }),
+  configImport,
+  deviceCollect: (deviceId: string, note?: string) => call<CollectOutcome>("device_collect", { deviceId, note: note ?? null }),
+  deviceDiagnose: (deviceId: string) => call<string>("device_diagnose", { deviceId }),
+  revisionsList: (deviceId: string) => call<RevisionMeta[]>("revisions_list", { deviceId }),
+  revisionDiff: (deviceId: string, from: string, to: string) => call<SectionDiff[]>("revision_diff", { deviceId, from, to }),
+  revisionText: (deviceId: string, id: string) => call<string>("revision_text", { deviceId, id }),
+  deviceTrust: (deviceId: string, channel: string, fingerprint: string) => call<void>("device_trust", { deviceId, channel, fingerprint }),
+  deviceUntrust: (deviceId: string, channel: string) => call<void>("device_untrust", { deviceId, channel }),
+  sessionsFetch: (deviceId: string, filter: SessionFilter) => call<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
+  cliRead: (deviceId: string, command: string) => call<CliOutcome>("cli_read", { deviceId, command }),
+  clientsFetch: (deviceId: string) => call<Fetched<ClientsReport>>("clients_fetch", { deviceId }),
+  logsFetch: (deviceId: string, query: LogQuery) => call<Fetched<LogPage>>("logs_fetch", { deviceId, query }),
+  lldpCheck: (deviceId: string) => call<Fetched<LldpReport>>("lldp_check", { deviceId }),
+  apiSetupStage: (deviceId: string) => call<StagedWrite>("api_setup_stage", { deviceId }),
+  apiSetupConfirm: (id: string, digest: string) => call<ApiSetupOutcome>("api_setup_confirm", { id, digest }),
 };
 
 /** Result of creating the read-only API user. The key itself never reaches the UI. */

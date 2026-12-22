@@ -128,7 +128,7 @@ export function ChangesBar({ deviceLabel }: { deviceLabel: string }) {
       <button className={`btn btn-small ${n ? "btn-attn" : "btn-ghost"}`} onClick={() => setOpen(!open)} title="Prepared changes that have not been pushed">
         Changes {n > 0 && <span className="count">{n}</span>}
       </button>
-      <button className="btn btn-small" disabled={!c.dirty} onClick={c.save} title="Save the change list encrypted on this PC. Nothing is sent.">
+      <button className="btn btn-small" disabled={!c.dirty} onClick={c.save} title="Save the change list encrypted. Nothing is sent.">
         {c.dirty ? "Save" : "Saved"}
       </button>
       <button

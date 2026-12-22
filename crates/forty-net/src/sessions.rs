@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::collect::{num, text};
-use crate::rest::RestClient;
+use crate::rest::{enc, RestClient};
 use crate::NetError;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -75,17 +75,65 @@ fn proto_name(v: &Value) -> String {
     }
 }
 
-fn enc(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_') { c.to_string() } else { format!("%{:02X}", c as u32) })
-        .collect()
+/// Newer releases have `firewall/sessions`; older ones `firewall/session`,
+/// which uses other names for the same filters. An unknown filter name is
+/// ignored by FortiOS, so the names must match the endpoint.
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    Sessions,
+    Session,
+    /// `session` without the optional parameters.
+    SessionMinimal,
 }
 
-/// Fetch sessions; if the endpoint is missing, retry with a minimal query.
+/// Fetch sessions from the newest endpoint this FortiGate has.
 pub async fn fetch(rest: &RestClient, f: &SessionFilter) -> Result<(Vec<Session>, Option<u64>), NetError> {
-    match fetch_with(rest, f, true).await {
-        Err(NetError::NotFound { .. }) | Err(NetError::Http { status: 400, .. }) => fetch_with(rest, f, false).await,
-        other => other,
+    let mut last = NetError::NotFound { path: "/api/v2/monitor/firewall/sessions".into() };
+    for ep in [Endpoint::Sessions, Endpoint::Session, Endpoint::SessionMinimal] {
+        match fetch_with(rest, f, ep).await {
+            Err(e @ (NetError::NotFound { .. } | NetError::Http { status: 400 | 405, .. })) => last = e,
+            Ok((list, total)) => return Ok((list.into_iter().filter(|s| f.matches(s)).collect(), total)),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+fn query(f: &SessionFilter, ep: Endpoint, start: usize, count: u32) -> String {
+    let mut q = match ep {
+        Endpoint::Sessions => format!("/api/v2/monitor/firewall/sessions?ip_version=ipv4&start={start}&count={count}&summary=true"),
+        Endpoint::Session => format!("/api/v2/monitor/firewall/session?ip_version=ipv4&start={start}&count={count}&summary=true"),
+        Endpoint::SessionMinimal => format!("/api/v2/monitor/firewall/session?start={start}&count={count}"),
+    };
+    let (src, dst, port) = if ep == Endpoint::Sessions { ("srcaddr", "dstaddr", "dstport") } else { ("source", "destination", "destport") };
+    for (k, v) in [
+        (src, f.srcaddr.clone()),
+        (dst, f.dstaddr.clone()),
+        (port, f.dstport.map(|x| x.to_string())),
+        ("policyid", f.policyid.map(|x| x.to_string())),
+        ("protocol", f.protocol.clone()),
+    ] {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            q.push_str(&format!("&{k}={}", enc(&v)));
+        }
+    }
+    q
+}
+
+impl SessionFilter {
+    /// Check a session against the filter. Used on REST results too, so a
+    /// filter FortiOS ignored never shows unrelated sessions. Networks and
+    /// ranges are left to FortiOS.
+    fn matches(&self, s: &Session) -> bool {
+        let ip = |want: &Option<String>, got: &str| match want.as_deref().filter(|w| w.parse::<std::net::IpAddr>().is_ok()) {
+            Some(w) => w == got,
+            None => true,
+        };
+        ip(&self.srcaddr, &s.src)
+            && ip(&self.dstaddr, &s.dst)
+            && self.dstport.is_none_or(|p| p == s.dport)
+            && (self.policyid.is_none() || s.policy_id.is_none() || self.policyid == s.policy_id)
+            && self.protocol.as_deref().filter(|p| !p.is_empty()).is_none_or(|p| p.eq_ignore_ascii_case(&s.proto) || p.parse::<u8>().is_ok())
     }
 }
 
@@ -110,10 +158,7 @@ pub fn parse_session_list(text: &str, f: &SessionFilter) -> Vec<Session> {
         let (dst, dport) = split_hostport(c[4]);
         let nat = (c[3] != "-").then(|| split_hostport(c[3]).0);
         let s = Session { proto: c[0].to_lowercase(), src, sport, dst, dport, expiry_s: c[1].parse().unwrap_or(0), nat_src: nat, ..Default::default() };
-        if f.srcaddr.as_deref().is_some_and(|x| x != s.src) || f.dstaddr.as_deref().is_some_and(|x| x != s.dst) || f.dstport.is_some_and(|p| p != s.dport) {
-            continue;
-        }
-        if f.protocol.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&s.proto)) {
+        if !f.matches(&s) {
             continue;
         }
         out.push(s);
@@ -124,33 +169,14 @@ pub fn parse_session_list(text: &str, f: &SessionFilter) -> Vec<Session> {
     out
 }
 
-async fn fetch_with(rest: &RestClient, f: &SessionFilter, full: bool) -> Result<(Vec<Session>, Option<u64>), NetError> {
+async fn fetch_with(rest: &RestClient, f: &SessionFilter, ep: Endpoint) -> Result<(Vec<Session>, Option<u64>), NetError> {
     let want = f.count.unwrap_or(1000).clamp(20, 5000);
     let mut out = Vec::new();
     let mut total = None;
     let mut start = 0;
     while (out.len() as u32) < want {
         let page = (want - out.len() as u32).min(1000);
-        let mut q = if full {
-            format!("/api/v2/monitor/firewall/session?ip_version=ipv4&start={start}&count={page}&summary=true")
-        } else {
-            format!("/api/v2/monitor/firewall/session?start={start}&count={page}")
-        };
-        if let Some(v) = &f.srcaddr {
-            q.push_str(&format!("&srcaddr={}", enc(v)));
-        }
-        if let Some(v) = &f.dstaddr {
-            q.push_str(&format!("&dstaddr={}", enc(v)));
-        }
-        if let Some(v) = f.dstport {
-            q.push_str(&format!("&dstport={v}"));
-        }
-        if let Some(v) = f.policyid {
-            q.push_str(&format!("&policyid={v}"));
-        }
-        if let Some(v) = &f.protocol {
-            q.push_str(&format!("&protocol={}", enc(v)));
-        }
+        let q = query(f, ep, start, page);
         let v = rest.get(&q).await?;
         let r = v.get("results").unwrap_or(&v);
         let details = r.get("details").cloned().unwrap_or_else(|| r.clone());
@@ -352,6 +378,17 @@ pub fn analyse(sessions: Vec<Session>, total: Option<u64>, snap: Option<&Snapsho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_names_follow_the_endpoint() {
+        let f = SessionFilter { srcaddr: Some("10.0.0.5".into()), dstaddr: Some("8.8.8.8".into()), dstport: Some(53), protocol: Some("udp".into()), ..Default::default() };
+        let new = query(&f, Endpoint::Sessions, 0, 100);
+        assert!(new.contains("/sessions?") && new.contains("&srcaddr=10.0.0.5&dstaddr=8.8.8.8&dstport=53&protocol=udp"), "{new}");
+        let old = query(&f, Endpoint::Session, 0, 100);
+        assert!(old.contains("/session?") && old.contains("&source=10.0.0.5&destination=8.8.8.8&destport=53"), "{old}");
+        // Unrelated rows are dropped even if FortiOS ignored the filter.
+        assert!(!f.matches(&Session { src: "10.0.0.9".into(), dst: "8.8.8.8".into(), dport: 53, proto: "udp".into(), ..Default::default() }));
+    }
 
     #[test]
     fn suggests_smb_and_scan() {

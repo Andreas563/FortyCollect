@@ -1,0 +1,16 @@
+[package]
+name = "forty-server"
+description = "FortyCollect for Docker: the same app and UI, served on localhost behind a passphrase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forty-app = { path = "../forty-app" }
+forty-core = { path = "../forty-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+zeroize = "1"

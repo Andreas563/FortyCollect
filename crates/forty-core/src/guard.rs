@@ -277,9 +277,21 @@ fn validate_action(a: &WriteAction) -> Result<()> {
             if lines.iter().any(|l| l.chars().any(|c| c.is_control() && c != '\t')) {
                 return Err(Error::Invalid("CLI lines must not contain control characters".into()));
             }
+            if let Some(l) = lines.iter().find(|l| l.contains('?')) {
+                return Err(Error::Invalid(format!("{QUESTION_MARK}: {}", l.trim())));
+            }
         }
     }
     Ok(())
+}
+
+/// FortiOS 7.4 and later ask for the administrator's password when an admin,
+/// API user or admin profile is saved.
+pub fn touches_admins(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let l = l.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        ["config system admin", "config system api-user", "config system accprofile", "execute api-user"].iter().any(|p| l.starts_with(p))
+    })
 }
 
 /// Render the exact request. Secrets are never included: the token is shown as
@@ -312,6 +324,9 @@ pub fn render(t: &Target, a: &WriteAction) -> String {
                 s.push_str(l);
                 s.push('\n');
             }
+            if touches_admins(lines) {
+                s.push_str("# (if FortiOS asks for the current administrator password, the stored SSH password is entered)\n");
+            }
             if *hold_secs > 0 {
                 s.push_str(&format!("# (session kept open {hold_secs} s to capture output, then closed)\n"));
             }
@@ -343,7 +358,8 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose hardware deviceinfo",
     "diagnose hardware sysinfo",
     "diagnose netlink interface list",
-    "diagnose netlink brctl",
+    "diagnose netlink brctl list",
+    "diagnose netlink brctl name host",
     "diagnose ip arp list",
     "diagnose ip address list",
     "diagnose ip route list",
@@ -374,11 +390,19 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose switch-controller switch-info poe",
     "diagnose switch-controller switch-info 802.1x",
     "diagnose wireless-controller wlac -d sta",
-    "diagnose sys ha status",
-    "diagnose sys ha checksum",
     "diagnose hardware sysinfo memory",
     "diagnose ips anomaly list",
 ];
+
+/// Words that never belong in a read, wherever they appear in the line.
+const DANGEROUS_WORDS: &[&str] = &[
+    "clear", "kill", "delete", "del", "reset", "reboot", "shutdown", "restore", "factoryreset", "format", "recalculate", "set", "add", "enable", "disable", "flush",
+    "start", "stop", "restart", "upgrade", "update", "erase", "purge", "generate-key",
+];
+
+/// `?` opens the FortiOS help the moment it is typed, also in the middle of a
+/// line, so what FortiOS would run is not what the user saw.
+const QUESTION_MARK: &str = "a `?` opens the FortiOS help instead of being sent as text, so the line would not run as shown. Leave it out";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "class", content = "why", rename_all = "snake_case")]
@@ -392,6 +416,9 @@ pub enum CliClass {
 pub fn classify_cli(line: &str) -> CliClass {
     if line.chars().any(|c| c.is_control() && c != '\t') {
         return CliClass::Write("contains control characters".into());
+    }
+    if line.contains('?') {
+        return CliClass::Write(QUESTION_MARK.into());
     }
     let norm = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.is_empty() {
@@ -436,10 +463,7 @@ pub fn classify_cli(line: &str) -> CliClass {
             if SAFE_PREFIXES.iter().any(|p| expanded == p.trim_end() || expanded.starts_with(p)) {
                 // `session list` is a read, but `session clear` must never slip
                 // through on a prefix, so double-check dangerous verbs.
-                if ["clear", "kill", "delete", "reset", "reboot", "shutdown", "restore", "factoryreset", "format"]
-                    .iter()
-                    .any(|v| expanded.split(' ').any(|w| w == *v))
-                {
+                if expanded.split(' ').any(|w| DANGEROUS_WORDS.contains(&w)) {
                     return CliClass::Write(format!("`{first}` command with a destructive verb"));
                 }
                 CliClass::Read
@@ -485,6 +509,8 @@ mod tests {
             "diagnose sys top 2 20",
             "execute ping 8.8.8.8",
             "diagnose wireless-controller wlac -c wtp",
+            "diagnose sys ha checksum cluster",
+            "diagnose netlink brctl name host root.b",
         ] {
             assert_eq!(classify_cli(r), CliClass::Read, "{r}");
         }
@@ -501,6 +527,11 @@ mod tests {
             "get system status\nexecute reboot",
             "show x; execute reboot",
             "",
+            "diagnose sys ha checksum recalculate",
+            "diagnose netlink brctl add x",
+            "diagnose netlink brctl",
+            "execute ping 8.8.8.8 ?",
+            "get system ?",
         ] {
             assert!(matches!(classify_cli(w), CliClass::Write(_)), "{w}");
         }
@@ -551,6 +582,15 @@ mod tests {
         assert!(matches!(classify_cli("sudo root execute reboot"), CliClass::Write(_)));
         assert!(matches!(classify_cli("sudo root config system global"), CliClass::Write(_)));
         assert!(matches!(classify_cli("sudo"), CliClass::Write(_)));
+    }
+
+    #[test]
+    fn question_marks_are_refused_and_the_password_answer_is_shown() {
+        let mut g = Guard::new();
+        let a = |l: &str| WriteAction::Cli { lines: vec![l.into()], hold_secs: 0 };
+        assert!(g.stage(target(), a("set comments \"why?\""), "").is_err());
+        assert!(g.stage(target(), a("config system  admin"), "").unwrap().rendered.contains("stored SSH password is entered"));
+        assert!(!g.stage(target(), a("config firewall policy"), "").unwrap().rendered.contains("SSH password"));
     }
 
     #[test]

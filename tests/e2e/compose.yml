@@ -1,0 +1,45 @@
+# End-to-end test: FortyCollect in Docker, three pretend FortiGates and a real
+# browser, on a network without internet access.
+#   tests/e2e/run.sh
+name: fortycollect-test
+
+x-mock: &mock
+  image: fortycollect-test-mock
+  pull_policy: never
+  networks: [lab]
+
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+    image: fortycollect-test-app
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/data:uid=65532,gid=65532,mode=0700"]
+    networks: [lab]
+  fgt74:
+    <<: *mock
+    build: mock # one image, used by all three
+    environment: { FOS: "7.4" }
+  fgt76:
+    <<: *mock
+    environment: { FOS: "7.6" }
+  fgt80:
+    <<: *mock
+    environment: { FOS: "8.0" }
+  browser:
+    build: browser
+    image: fortycollect-test-browser
+    # Same address as in real use: http://localhost:8088
+    network_mode: "service:app"
+    depends_on: [app, fgt74, fgt76, fgt80]
+    init: true
+    shm_size: 512m
+    volumes: ["./out:/out"]
+    command: ["node", "/work/run.mjs"]
+
+networks:
+  lab:
+    internal: true

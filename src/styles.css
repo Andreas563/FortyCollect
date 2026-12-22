@@ -93,7 +93,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2b5fd9; outline-
 
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; margin: 0 0 12px; }
 .kv dt { color: var(--muted); }
-.kv dd { margin: 0; word-break: break-all; }
+.kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-weight: 600; }
 .pill-ok, .pill-write_mode_disabled, .pill-cancelled { color: #7ee287; border-color: #2f6b3a; }
@@ -411,3 +411,20 @@ input.stree-filter { margin: 0 0 6px; }
 .progress-bar div { height: 100%; width: 35%; background: var(--red, #e5352b); animation: pb 1.4s ease-in-out infinite; }
 @keyframes pb { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
 .stree-step { font-size: 11px; color: var(--muted); padding: 0 8px 4px 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Setup form, sign-in and lookups */
+.quick .quick-progress { margin: 8px 0; }
+.quick .callout { margin-bottom: 12px; }
+.quick details { margin-bottom: 12px; }
+.first { max-width: 720px; margin: 4vh auto 0; }
+.first-head { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; }
+.first-head h2, .first-head p { margin: 0 0 4px; }
+.gate { width: min(420px, 92vw); margin: 14vh auto; display: flex; flex-direction: column; }
+.gate img { align-self: center; margin-bottom: 12px; }
+.gate h1 { text-align: center; }
+.gate .callout { margin-bottom: 12px; }
+.path-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 12px; align-items: end; }
+.path-form .btn { margin-bottom: 12px; }
+.path-form .field input, .path-form .field select { width: 100%; }
+.verdict { font-size: 16px; font-weight: 600; margin-bottom: 12px; }
+.verdict .tag { font-size: 13px; padding: 2px 8px; }
+.health-card { overflow-x: auto; }

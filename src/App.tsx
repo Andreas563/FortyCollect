@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { api, AppInfo, CustomerSummary, DeviceSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
 import { AuditView } from "./components/AuditView";
 import { BestPractice } from "./components/BestPractice";
 import { Clients } from "./components/Clients";
+import { Firmware } from "./components/Firmware";
+import { Gate } from "./components/Gate";
+import { Health } from "./components/Health";
 import { Interfaces } from "./components/Interfaces";
 import { Logs } from "./components/Logs";
+import { PathCheck } from "./components/PathCheck";
 import { Policies } from "./components/Policies";
+import { QuickConnect, QuickPreset } from "./components/QuickConnect";
 import { Revisions } from "./components/Revisions";
 import { SwitchPorts } from "./components/SwitchPorts";
 import { ChangesBar, ChangesProvider } from "./changes";
@@ -23,11 +27,15 @@ import { Topology } from "./components/Topology";
 import { Troubleshoot } from "./components/Troubleshoot";
 import { TrustProvider } from "./components/TrustDialog";
 import { WifiFan } from "./components/WifiFan";
+import { isDesktop, onProgress, server } from "./transport";
 
 type View =
   | "fleet"
   | "inventory"
   | "overview"
+  | "health"
+  | "firmware"
+  | "path"
   | "policies"
   | "interfaces"
   | "topology"
@@ -44,6 +52,7 @@ type View =
 
 const DEVICE_VIEWS: [View, string][] = [
   ["overview", "Overview"],
+  ["health", "Health"],
   ["policies", "Policies"],
   ["interfaces", "Interfaces"],
   ["topology", "Switch topology"],
@@ -53,15 +62,19 @@ const DEVICE_VIEWS: [View, string][] = [
   ["sessions", "Sessions"],
   ["logs", "Logs"],
   ["practice", "Best practice"],
+  ["firmware", "Firmware & upgrade"],
   ["revisions", "Config revisions"],
+  ["path", "Path check"],
   ["troubleshoot", "Troubleshoot"],
 ];
 
 export function App() {
   return (
-    <TrustProvider>
-      <Shell />
-    </TrustProvider>
+    <Gate>
+      <TrustProvider>
+        <Shell />
+      </TrustProvider>
+    </Gate>
   );
 }
 
@@ -83,9 +96,7 @@ function Shell() {
   /** Live connect steps per device, from the backend's collect-progress events. */
   const [steps, setSteps] = useState<Record<string, { label: string; lines: { at: number; text: string }[]; done: boolean }>>({});
   useEffect(() => {
-    let off: (() => void) | undefined;
-    listen<{ device_id: string; text: string }>("collect-progress", (e) => {
-      const { device_id, text } = e.payload;
+    return onProgress(({ device_id, text }) => {
       setSteps((m) => {
         const cur = m[device_id] ?? { label: "", lines: [], done: false };
         const last = cur.lines[cur.lines.length - 1];
@@ -94,12 +105,10 @@ function Shell() {
         const lines = same ? [...cur.lines.slice(0, -1), { at: Date.now(), text }] : [...cur.lines, { at: Date.now(), text }].slice(-40);
         return { ...m, [device_id]: { ...cur, lines, done: text === "Done" } };
       });
-    })
-      .then((u) => (off = u))
-      .catch(() => undefined);
-    return () => off?.();
+    });
   }, []);
   const [manage, setManage] = useState<ManageSel>({ kind: "none" });
+  const [quick, setQuick] = useState<QuickPreset | true | null>(null);
   const [dlg, setDlg] = useState<{ title: string; text: string; danger?: boolean; input?: string; ok: string; onOk: (v: string) => Promise<void> | void } | null>(null);
   const [diag, setDiag] = useState<{ label: string; text: string | null } | null>(null);
   const [apiSetup, setApiSetup] = useState<{ staged: StagedWrite; d: DeviceSummary; label: string } | null>(null);
@@ -143,9 +152,9 @@ function Shell() {
     }
   }
 
-  /** Connect read-only to a FortiGate, then (optionally) open it. */
+  /** Connect read-only to a FortiGate, then (optionally) open it. Returns the error, if any. */
   const connect = useCallback(
-    async (d: DeviceSummary, label: string, openAfter = true) => {
+    async (d: DeviceSummary, label: string, openAfter = true, quiet = false): Promise<string | null> => {
       setConn((c) => ({ ...c, [d.id]: { busy: true } }));
       setSteps((m) => ({ ...m, [d.id]: { label, lines: [{ at: Date.now(), text: "Starting (read-only)" }], done: false } }));
       try {
@@ -154,27 +163,34 @@ function Shell() {
           setConn((c) => ({ ...c, [d.id]: {} }));
           const list = await net.snapshotList();
           setSnapshots(list);
+          // A new FortiGate is named after its hostname on the first connect.
+          reload().catch(() => undefined);
           if (openAfter) {
             setActive(await net.snapshotGet(o.snapshot_id));
             setView("overview");
           }
-          if (o.warnings.length) setToast(`Connected with ${o.warnings.length} warning(s): ${o.warnings.slice(0, 2).join("; ")}`);
-          // SSH-only device: offer to create a read-only REST API user.
+          // The pop-up below says the same as the SSH-only note.
           const hasSsh = !!d.ssh_username && (d.has_ssh_password || d.has_ssh_key);
-          if (openAfter && !d.has_api_token && hasSsh && shouldOfferApiSetup(d.id)) {
+          const offer = openAfter && !d.has_api_token && hasSsh && shouldOfferApiSetup(d.id);
+          if (o.warnings.length && !offer) setToast(`Connected with ${o.warnings.length} warning(s): ${o.warnings.slice(0, 2).join("; ")}`);
+          // SSH-only device: offer to create a read-only REST API user.
+          if (offer) {
             net
               .apiSetupStage(d.id)
               .then((staged) => setApiSetup({ staged, d, label }))
               .catch((e) => setToast(`API user setup not offered: ${errText(e)}`));
           }
+          return null;
         } else {
           const msg = o.status === "failed" ? o.message : "The FortiGate's identity was not trusted.";
           setConn((c) => ({ ...c, [d.id]: { error: msg } }));
-          if (openAfter) setToast(`${d.name}: ${msg}`);
+          if (openAfter && !quiet) setToast(`${d.name}: ${msg}`);
+          return msg;
         }
       } catch (e) {
         setConn((c) => ({ ...c, [d.id]: { error: errText(e) } }));
-        if (openAfter) setToast(`${d.name}: ${errText(e)}`);
+        if (openAfter && !quiet) setToast(`${d.name}: ${errText(e)}`);
+        return errText(e);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -186,31 +202,23 @@ function Shell() {
     return fallback;
   };
 
-  async function addDevice(c: CustomerSummary) {
+  async function addCustomer(name: string) {
     try {
-      let siteId = c.sites[0]?.id;
-      if (!siteId) {
-        siteId = await api.siteAdd(c.id, "Main");
-        await reload();
-      }
-      setManage({ kind: "new-device", siteId });
-      setView("inventory");
+      const id = await api.customerAdd(name);
+      await api.siteAdd(id, "Main site");
+      await reload();
+      setQuick({ customer: name, site: "Main site" });
     } catch (e) {
       setToast(errText(e));
     }
   }
 
-  async function addCustomer(name: string) {
-    try {
-      const id = await api.customerAdd(name);
-      const siteId = await api.siteAdd(id, "Main");
-      await reload();
-      setManage({ kind: "new-device", siteId });
-      setView("inventory");
-    } catch (e) {
-      setToast(errText(e));
-    }
-  }
+  const quickForm = {
+    data,
+    reload,
+    connect: (d: DeviceSummary, label: string) => connect(d, label, true, true),
+    steps: (id: string) => (steps[id]?.lines ?? []).map((l) => l.text),
+  };
 
   async function openFile() {
     try {
@@ -268,12 +276,12 @@ function Shell() {
               setView("inventory");
             }}
             onAddCustomer={addCustomer}
-            onAddDevice={addDevice}
+            onAddDevice={(c) => setQuick(c ? { customer: c.name, site: c.sites[0]?.name ?? "" } : true)}
             onOpenFile={openFile}
             onDelete={(kind, id, name, detail) =>
               setDlg({
                 title: `Delete ${kind === "device" ? "FortiGate" : kind} “${name}”?`,
-                text: `This removes ${detail} from this PC. Nothing is changed on any FortiGate. This cannot be undone.`,
+                text: `This removes ${detail} from FortyCollect. Nothing is changed on any FortiGate. This cannot be undone.`,
                 danger: true,
                 ok: "Delete",
                 onOk: async () => {
@@ -321,10 +329,7 @@ function Shell() {
                 },
               })
             }
-            onAddDeviceToSite={(siteId) => {
-              setManage({ kind: "new-device", siteId });
-              setView("inventory");
-            }}
+            onAddDeviceToSite={(c, s) => setQuick({ customer: c.name, site: s.name })}
             onCloseFile={(id) => {
               net.snapshotRemove(id).catch(() => undefined);
               setSnapshots((l) => l.filter((x) => x.id !== id));
@@ -346,6 +351,11 @@ function Shell() {
         <button className={view === "security" ? "active" : ""} onClick={() => setView("security")}>
           Security
         </button>
+        {!isDesktop && (
+          <button onClick={() => server.logout().finally(() => window.location.reload())} title="Lock the vault for every open tab">
+            Lock
+          </button>
+        )}
         {info && <div className="version">v{info.version}</div>}
       </nav>
 
@@ -363,16 +373,18 @@ function Shell() {
             open={open}
             conn={conn}
             connect={connect}
-            onAddCustomer={() => {
-              setManage({ kind: "none" });
-              setView("inventory");
-            }}
+            quickForm={quickForm}
+            loaded={info != null}
+            onAdd={() => setQuick(true)}
           />
         )}
         {view === "inventory" && (
-          <Inventory data={data} reload={reload} onStaged={setStaged} sel={manage} setSel={setManage} onConnect={(d) => connect(d, labelOf(d.id, d.name), true)} />
+          <Inventory data={data} reload={reload} onStaged={setStaged} sel={manage} setSel={setManage} onAdd={(customer, site) => setQuick({ customer, site })} onConnect={(d) => connect(d, labelOf(d.id, d.name), true)} />
         )}
         {active && view === "overview" && <Overview v={active} go={(x) => setView(x as View)} label={deviceLabel} />}
+        {active && view === "health" && <Health key={active.id} v={active} label={deviceLabel} />}
+        {active && view === "firmware" && <Firmware v={active} />}
+        {active && view === "path" && <PathCheck key={active.id} v={active} label={deviceLabel} />}
         {active && view === "policies" && <Policies v={active} label={deviceLabel} />}
         {active && view === "interfaces" && <Interfaces v={active} label={deviceLabel} />}
         {active && view === "topology" && (
@@ -409,6 +421,16 @@ function Shell() {
             if (r) setResult({ title: r.sent ? (r.errors.length ? "Sent with FortiOS errors" : "Sent") : "Not sent", text: [r.message, ...r.errors, "", r.output].join("\n") });
           }}
         />
+      )}
+      {quick && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qc-title">
+          <div className="modal">
+            <header>
+              <h2 id="qc-title">Add FortiGate</h2>
+            </header>
+            <QuickConnect {...quickForm} preset={quick === true ? undefined : quick} onDone={() => setQuick(null)} onCancel={() => setQuick(null)} />
+          </div>
+        </div>
       )}
       {dlg && <Dialog d={dlg} onClose={() => setDlg(null)} />}
       <ConnectPanel steps={steps} conn={conn} onClose={(id) => setSteps((m) => { const n = { ...m }; delete n[id]; return n; })} />
@@ -561,7 +583,7 @@ function ConnectPanel({
             <div className="row">
               <span className={`dot ${busy ? "dot-busy" : err ? "dot-danger" : "dot-ok"}`} />
               <b className="grow ellipsis">{s.label.split(" / ").pop()}</b>
-              <span className="muted small">{Math.round((now - start) / 1000)} s</span>
+              <span className="muted small">{Math.max(0, Math.round((now - start) / 1000))} s</span>
               {!busy && (
                 <button className="icon-btn" onClick={() => onClose(id)} title="Close">
                   ×

@@ -77,7 +77,11 @@ pub struct SectionDiff {
 type Flat = BTreeMap<String, (String, Option<String>, String, BTreeMap<String, String>)>;
 
 fn mask(field: &str, v: &str) -> String {
-    if v.starts_with("ENC ") || field.contains("passw") || field.contains("psksecret") || field.contains("secret") || field == "key" {
+    // FortiOS salts these again for every export, so a new value does not mean
+    // a new password.
+    if v.starts_with("ENC ") || (v.starts_with("-----BEGIN") && v.contains("PRIVATE KEY")) {
+        "(encrypted by FortiOS)".into()
+    } else if field.contains("passw") || field.contains("psksecret") || field.contains("secret") || field == "key" {
         format!("(secret #{})", &crate::crypto::sha256_hex(v.as_bytes())[..8])
     } else {
         v.to_string()
@@ -90,9 +94,15 @@ fn flatten(doc: &ConfigDoc) -> Flat {
         if let Some(g) = doc.root.sub("global") {
             walk(g, None, "", "", &mut out);
         }
-        if let Some(v) = doc.root.sub("vdom") {
-            for r in v.rows() {
-                walk(r.body, Some(r.key), "", "", &mut out);
+        // A backup has an empty `config vdom` block that declares the VDOMs
+        // and then one block per VDOM with its settings.
+        for i in &doc.root.items {
+            if let Item::Config { path, body } = i {
+                if path == "vdom" {
+                    for r in body.rows() {
+                        walk(r.body, Some(r.key), "", "", &mut out);
+                    }
+                }
             }
         }
     } else {
@@ -227,10 +237,19 @@ mod tests {
         assert!(kinds.contains(&("added", "3")));
         let ch = d[0].changes.iter().find(|c| c.key == "1").unwrap();
         assert_eq!(ch.fields, vec![FieldChange { field: "action".into(), old: Some("accept".into()), new: Some("deny".into()) }]);
-        // Secret values are masked but a change still shows.
-        let adm = d.iter().find(|s| s.section == "system admin").unwrap();
-        assert!(adm.changes[0].fields[0].new.as_deref().unwrap().starts_with("(secret #"));
-        assert!(!format!("{adm:?}").contains("xyz"));
+        // FortiOS salts ENC values anew for every export: that is not a change.
+        assert!(d.iter().all(|s| s.section != "system admin"));
+        // Other secrets are masked but a change still shows.
+        let m = |v: &str| mask("passwd", v);
+        assert!(m("one").starts_with("(secret #") && m("one") != m("two"));
         assert_eq!(summary(&d)[0], "firewall policy: 1 added, 1 removed, 1 changed");
+    }
+
+    #[test]
+    fn sees_changes_in_every_vdom_block() {
+        let t = |n: &str| format!("config vdom\nedit root\nnext\nedit b\nnext\nend\nconfig global\nconfig system global\n    set hostname \"x\"\nend\nend\nconfig vdom\nedit root\nconfig firewall policy\n    edit 1\n        set name \"a\"\n    next\nend\nnext\nend\nconfig vdom\nedit b\nconfig firewall policy\n    edit 1\n        set name \"{n}\"\n    next\nend\nnext\nend\n");
+        let d = diff_docs(&parse(&t("one")).unwrap(), &parse(&t("two")).unwrap());
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!((d[0].vdom.as_deref(), d[0].changes[0].key.as_str()), (Some("b"), "1"));
     }
 }

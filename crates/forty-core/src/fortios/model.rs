@@ -2,11 +2,13 @@
 //! (when connected) enriched with live monitor data.
 //!
 //! The configuration of a `show` export omits default values, so every
-//! accessor here applies the FortiOS 7.4 default when a key is missing.
+//! accessor here applies the FortiOS default when a key is missing (the
+//! default of the release that wrote the file, where releases differ).
 
 use serde::{Deserialize, Serialize};
 
 use super::config::{ConfigDoc, Row};
+use super::version::FosVersion;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -48,6 +50,9 @@ pub struct ObjectNames {
     pub switch_vlans: Vec<NamedRef>,
     /// switch-controller security-policy 802-1X entries.
     pub port_security_policies: Vec<NamedRef>,
+    /// Virtual IPs and VIP groups.
+    #[serde(default)]
+    pub vips: Vec<NamedRef>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -86,6 +91,11 @@ pub struct HaInfo {
     pub override_enabled: bool,
     pub priority: u32,
     pub mgmt_interfaces: bool,
+    /// Heartbeat encryption and authentication.
+    #[serde(default)]
+    pub encryption: bool,
+    #[serde(default)]
+    pub authentication: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -105,6 +115,9 @@ pub struct Interface {
     pub description: Option<String>,
     #[serde(default)]
     pub fortilink: bool,
+    /// DHCP snooping on this FortiSwitch VLAN.
+    #[serde(default)]
+    pub dhcp_snooping: bool,
     // Live
     #[serde(default)]
     pub link: Option<bool>,
@@ -135,6 +148,9 @@ pub struct Policy {
     pub service: Vec<String>,
     pub internet_service: bool,
     pub users: Vec<String>,
+    /// A source, destination or service is negated ("everything except").
+    #[serde(default)]
+    pub negated: bool,
     pub schedule: String,
     pub nat: bool,
     pub logtraffic: String,
@@ -167,6 +183,10 @@ pub struct SwitchPort {
     pub security_policy: Option<String>,
     pub admin_up: bool,
     pub poe: Option<bool>,
+    #[serde(default)]
+    pub loop_guard: bool,
+    #[serde(default)]
+    pub bpdu_guard: bool,
     // Live
     #[serde(default)]
     pub link_up: Option<bool>,
@@ -295,6 +315,9 @@ pub struct VpnTunnel {
     pub dhgrp: Vec<String>,
     pub kind: String,
     pub dpd: String,
+    /// An additional post-quantum key exchange (ML-KEM) is configured.
+    #[serde(default)]
+    pub pqc: bool,
     // Live
     #[serde(default)]
     pub up: Option<bool>,
@@ -472,6 +495,8 @@ impl Snapshot {
                     override_enabled: h.is("override", "enable"),
                     priority: parse_u32(h.get("priority"), 128),
                     mgmt_interfaces: h.sub("ha-mgmt-interfaces").is_some_and(|m| m.row_count() > 0),
+                    encryption: h.is("encryption", "enable"),
+                    authentication: h.is("authentication", "enable"),
                 });
             }
         }
@@ -481,7 +506,8 @@ impl Snapshot {
             s.interfaces.push(Interface {
                 name: r.key.to_string(),
                 vdom: r.get("vdom").map(str::to_string),
-                kind: r.get_or("type", "physical").to_string(),
+                // A backup leaves the type out for VLAN interfaces.
+                kind: r.get_or("type", if r.get("vlanid").is_some() { "vlan" } else { "physical" }).to_string(),
                 alias: r.get("alias").map(str::to_string),
                 role: r.get_or("role", "undefined").to_string(),
                 ip: ip_mask(&r),
@@ -493,6 +519,7 @@ impl Snapshot {
                 status_up: !r.is("status", "down"),
                 description: r.get("description").map(str::to_string),
                 fortilink: r.is("fortilink", "enable"),
+                dhcp_snooping: r.is("switch-controller-dhcp-snooping", "enable"),
                 ..Default::default()
             });
         }
@@ -544,6 +571,7 @@ impl Snapshot {
                 service: strs(r.values("service")),
                 internet_service: r.is("internet-service", "enable") || r.is("internet-service-src", "enable"),
                 users,
+                negated: ["srcaddr-negate", "dstaddr-negate", "service-negate", "internet-service-negate", "internet-service-src-negate"].iter().any(|k| r.is(k, "enable")),
                 schedule: r.get_or("schedule", "always").to_string(),
                 nat: r.is("nat", "enable"),
                 logtraffic: r.get_or("logtraffic", "utm").to_string(),
@@ -572,6 +600,8 @@ impl Snapshot {
                             security_policy: pr.get("port-security-policy").map(str::to_string),
                             admin_up: !pr.is("status", "down"),
                             poe: pr.get("poe-status").map(|v| v == "enable"),
+                            loop_guard: pr.is("loop-guard", "enabled"),
+                            bpdu_guard: pr.is("stp-bpdu-guard", "enabled"),
                             ..Default::default()
                         })
                         .collect()
@@ -651,16 +681,19 @@ impl Snapshot {
         }
 
         // VPN
+        let fos8 = s.system.version.as_deref().and_then(FosVersion::find).is_some_and(|v| v.at_least(8, 0));
+        let default_dh: &[&str] = if fos8 { &["20", "21"] } else { &["14", "5"] };
         for (_, r) in doc.rows("vpn ipsec phase1-interface") {
             s.vpns.push(VpnTunnel {
                 name: r.key.to_string(),
                 interface: r.get("interface").map(str::to_string),
                 remote_gw: r.get("remote-gw").map(str::to_string),
-                ike_version: parse_u32(r.get("ike-version"), 1) as u8,
+                ike_version: parse_u32(r.get("ike-version"), if fos8 { 2 } else { 1 }) as u8,
                 proposals: strs(r.values("proposal")),
-                dhgrp: if r.values("dhgrp").is_empty() { vec!["14".into(), "5".into()] } else { strs(r.values("dhgrp")) },
+                dhgrp: if r.values("dhgrp").is_empty() { default_dh.iter().map(|g| g.to_string()).collect() } else { strs(r.values("dhgrp")) },
                 kind: r.get_or("type", "static").to_string(),
                 dpd: r.get_or("dpd", "on-demand").to_string(),
+                pqc: (1..=7).any(|i| r.values(&format!("addke{i}")).iter().any(|v| v.starts_with("ml-kem") || v.starts_with("kyber"))),
                 up: None,
             });
         }
@@ -733,6 +766,7 @@ impl Snapshot {
             schedules,
             switch_vlans,
             port_security_policies: names("switch-controller security-policy 802-1X"),
+            vips: names("firewall vip").into_iter().chain(names("firewall vipgrp")).collect(),
         };
 
         for (_, r) in doc.rows("system admin") {

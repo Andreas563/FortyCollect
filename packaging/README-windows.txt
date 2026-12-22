@@ -6,7 +6,7 @@ Installer zip
   FortyCollect_..._x64_en-US.msi   For deployment with Intune/GPO.
 
 Portable zip
-  FortyCollect.exe                 Runs without installing. Needs the Microsoft Edge WebView2
+  FortyCollect_..._portable.exe    Runs without installing. Needs the Microsoft Edge WebView2
                                    runtime, which is built into Windows 11 and current Windows 10.
 
 The app is not code-signed yet. Windows SmartScreen may show "Windows protected your PC":

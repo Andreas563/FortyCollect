@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::config::{ConfigDoc, Item, Section};
+use super::firmware::{self, FirmwareReport};
 use super::model::{Policy, Snapshot};
+use super::version::FosVersion;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +43,8 @@ pub struct Report {
     pub score: u32,
     pub counts: HashMap<Severity, usize>,
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub firmware: FirmwareReport,
 }
 
 struct Ctx<'a> {
@@ -107,9 +111,17 @@ pub fn analyze(doc: Option<&ConfigDoc>, snap: &Snapshot) -> Report {
     ha_checks(&mut c);
     wireless_checks(&mut c);
     vpn_checks(&mut c);
+    switch_checks(&mut c);
     live_checks(&mut c);
+    let firmware = firmware::report(doc, snap);
+    firmware_checks(&mut c, &firmware);
 
     let mut findings = c.out;
+    if snap.system.vdom_mode {
+        for f in &mut findings {
+            f.fix = f.fix.take().map(in_global);
+        }
+    }
     findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.category.cmp(&b.category)));
     let mut counts = HashMap::new();
     for f in &findings {
@@ -128,7 +140,140 @@ pub fn analyze(doc: Option<&ConfigDoc>, snap: &Snapshot) -> Report {
         })
         .sum();
     let score = (100.0 / (1.0 + weighted / 50.0)).round() as u32;
-    Report { score, counts, findings }
+    Report { score, counts, findings, firmware }
+}
+
+/// With VDOMs enabled, system settings live under `config global`. Fixes for
+/// VDOM objects already carry their own `config vdom` lines.
+fn in_global(fix: Vec<String>) -> Vec<String> {
+    const VDOM_SCOPED: &[&str] = &["config vdom", "config global", "config system settings", "config system sdwan", "config system zone"];
+    let first = fix.first().map(String::as_str).unwrap_or("");
+    if !first.starts_with("config system ") || VDOM_SCOPED.iter().any(|p| first.starts_with(p)) {
+        return fix;
+    }
+    wrap("config global", None, fix)
+}
+
+fn in_vdom(vdom: Option<&str>, fix: Vec<String>) -> Vec<String> {
+    match vdom {
+        Some(v) => wrap("config vdom", Some(format!("    edit {}", q(v))), fix),
+        None => fix,
+    }
+}
+
+fn wrap(open: &str, edit: Option<String>, fix: Vec<String>) -> Vec<String> {
+    let pad = if edit.is_some() { "        " } else { "    " };
+    let mut out = vec![open.to_string()];
+    let has_edit = edit.is_some();
+    out.extend(edit);
+    out.extend(fix.into_iter().map(|l| format!("{pad}{l}")));
+    if has_edit {
+        out.push("    next".into());
+    }
+    out.push("end".into());
+    out
+}
+
+// ----- Firmware ---------------------------------------------------------------
+
+fn firmware_checks(c: &mut Ctx, f: &FirmwareReport) {
+    let ver = f.version.clone().unwrap_or_default();
+    let hit: Vec<_> = f.vulnerabilities.iter().filter(|v| v.applies != Some(false)).collect();
+    if let Some(worst) = hit.iter().map(|v| if v.exploited { Severity::Critical } else { v.severity }).min() {
+        let fixed = f.latest_in_train.clone().unwrap_or_default();
+        c.add(
+            "firmware-vulnerable",
+            worst,
+            "Firmware",
+            format!("FortiOS {ver} has {} known vulnerabilit{} that can affect this FortiGate", hit.len(), if hit.len() == 1 { "y" } else { "ies" }),
+            format!("Upgrade within the same train, to {fixed} or later. See Firmware for each advisory. Checked against Fortinet's advisories as of {}.", f.data_date),
+            hit.iter().map(|v| format!("{} {}{}", v.cve, v.title, if v.exploited { " (used in attacks)" } else { "" })).collect(),
+            None,
+            None,
+        );
+    } else if f.behind {
+        c.add(
+            "firmware-behind",
+            Severity::Low,
+            "Firmware",
+            format!("FortiOS {ver} is not the newest in its train ({} is)", f.latest_in_train.as_deref().unwrap_or("")),
+            "Patch releases in the same train bring fixes with little risk. Read the release notes and plan the upgrade.",
+            vec![],
+            None,
+            None,
+        );
+    }
+    if FosVersion::find(&ver).is_some_and(|v| !v.at_least(7, 4)) {
+        c.add(
+            "firmware-eos",
+            Severity::High,
+            "Firmware",
+            format!("FortiOS {ver} is no longer supported"),
+            "Releases before 7.4 no longer get security fixes. Follow Fortinet's upgrade path to a supported release.",
+            vec![],
+            None,
+            None,
+        );
+    }
+}
+
+// ----- Switching --------------------------------------------------------------
+
+fn switch_checks(c: &mut Ctx) {
+    let s = c.snap;
+    for w in &s.switches {
+        // Ports that carry one VLAN to an end device. Trunks and links to
+        // other switches must not get these protections.
+        let open: Vec<&str> = w
+            .ports
+            .iter()
+            .filter(|p| p.admin_up && p.native_vlan.is_some() && !p.allowed_vlans_all && p.allowed_vlans.is_empty() && p.peer_device.is_none() && !p.peer_is_fortigate)
+            .filter(|p| !p.loop_guard && !p.bpdu_guard)
+            .map(|p| p.name.as_str())
+            .collect();
+        if open.is_empty() {
+            continue;
+        }
+        let mut fix = vec!["config switch-controller managed-switch".to_string(), format!("    edit {}", q(&w.id)), "        config ports".into()];
+        for p in &open {
+            fix.extend([format!("            edit {}", q(p)), "                set loop-guard enabled".into(), "            next".into()]);
+        }
+        fix.extend(["        end".into(), "    next".into(), "end".into()]);
+        c.add(
+            &format!("switch-loop-{}", w.id),
+            Severity::Low,
+            "Switching",
+            format!("{} access port(s) on {} have no loop protection", open.len(), w.id),
+            "A cable plugged in twice, or a small unmanaged switch, can loop the whole VLAN. Loop guard shuts only the port that loops. BPDU guard also stops foreign switches.",
+            open.iter().map(|p| p.to_string()).collect(),
+            Some(in_vdom(w.vdom.as_deref(), fix)),
+            Some("Check that no other managed switch is behind these ports."),
+        );
+    }
+    let vlans: Vec<&super::model::Interface> = s
+        .interfaces
+        .iter()
+        .filter(|i| i.ip.is_some() && !i.dhcp_snooping && s.names.switch_vlans.iter().any(|v| v.name == i.name))
+        // Management VLANs FortiLink creates by itself.
+        .filter(|i| !["nac_segment", "quarantine", "rspan", "voice", "video", "onboarding"].iter().any(|x| i.name.starts_with(x)))
+        .collect();
+    if !vlans.is_empty() {
+        let mut fix = vec!["config system interface".to_string()];
+        for i in &vlans {
+            fix.extend([format!("    edit {}", q(&i.name)), "        set switch-controller-dhcp-snooping enable".into(), "    next".into()]);
+        }
+        fix.push("end".into());
+        c.add(
+            "switch-dhcp-snooping",
+            Severity::Low,
+            "Switching",
+            format!("{} FortiSwitch VLAN(s) without DHCP snooping", vlans.len()),
+            "Any device can answer DHCP requests and take over the traffic of others. With DHCP snooping only trusted ports may answer.",
+            vlans.iter().map(|i| i.name.clone()).collect(),
+            Some(fix),
+            Some("If a DHCP server sits behind a FortiSwitch port, set that port to `dhcp-snooping trusted` first, or clients stop getting addresses."),
+        );
+    }
 }
 
 // ----- Administrative access ------------------------------------------------
@@ -259,6 +404,18 @@ fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
     }
 
     if let Some(g) = doc.and_then(|d| d.first("system global")) {
+        if g.is("admin-forticloud-sso-login", "enable") {
+            c.add(
+                "admin-forticloud-sso",
+                Severity::Medium,
+                "Admin access",
+                "Administrators can sign in with FortiCloud SSO",
+                "Two login bypasses in this feature were used in attacks (CVE-2025-59718 and CVE-2026-24858). It is switched on when a FortiGate is registered in the GUI. Turn it off unless you use it.",
+                vec!["system global admin-forticloud-sso-login enable".into()],
+                Some(vec!["config system global".into(), "    set admin-forticloud-sso-login disable".into(), "end".into()]),
+                Some("Make sure you have another admin login that works."),
+            );
+        }
         if g.is("strong-crypto", "disable") {
             c.add(
                 "strong-crypto",
@@ -302,35 +459,45 @@ fn set_allowaccess(intf: &str, keep: &[&str]) -> Vec<String> {
 
 // ----- Firewall policies ----------------------------------------------------
 
+fn suffix(vdom: Option<&str>) -> String {
+    vdom.map(|v| format!("-{v}")).unwrap_or_default()
+}
+
 fn policy_checks(c: &mut Ctx) {
     let s = c.snap;
     let wan = wan_interfaces(s);
     let wanish = |v: &[String]| v.iter().any(|i| wan.contains(i) || i == "virtual-wan-link" || i.to_lowercase().contains("wan"));
 
-    let disabled: Vec<&Policy> = s.policies.iter().filter(|p| !p.enabled).collect();
-    if !disabled.is_empty() {
-        let mut fix = vec!["config firewall policy".to_string()];
-        for p in &disabled {
-            fix.push(format!("    delete {}", p.id));
+    // One finding per VDOM, because policy ids repeat between them.
+    let mut disabled: Vec<(Option<&str>, Vec<&Policy>)> = vec![];
+    for p in s.policies.iter().filter(|p| !p.enabled) {
+        match disabled.iter_mut().find(|(v, _)| *v == p.vdom.as_deref()) {
+            Some((_, l)) => l.push(p),
+            None => disabled.push((p.vdom.as_deref(), vec![p])),
         }
+    }
+    for (vdom, list) in disabled {
+        let mut fix = vec!["config firewall policy".to_string()];
+        fix.extend(list.iter().map(|p| format!("    delete {}", p.id)));
         fix.push("end".into());
         c.add(
-            "policy-disabled",
+            &format!("policy-disabled{}", suffix(vdom)),
             Severity::Info,
             "Cleanup",
-            format!("{} disabled firewall polic{}", disabled.len(), if disabled.len() == 1 { "y" } else { "ies" }),
+            format!("{} disabled firewall polic{}{}", list.len(), if list.len() == 1 { "y" } else { "ies" }, vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
             "Disabled policies add clutter and can be re-enabled by mistake. Delete them if they are no longer needed.",
-            disabled.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
-            Some(fix),
+            list.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
+            Some(in_vdom(vdom, fix)),
             Some("Check with the customer before deleting; some disabled policies are kept on purpose."),
         );
     }
 
     for p in s.policies.iter().filter(|p| p.enabled && p.action == "accept") {
-        let label = format!("#{} {}", p.id, if p.name.is_empty() { "(no name)" } else { &p.name });
-        if is_all(&p.srcaddr) && is_all(&p.dstaddr) && is_all(&p.service) && !p.internet_service {
+        let vd = suffix(p.vdom.as_deref());
+        let label = format!("#{} {}{}", p.id, if p.name.is_empty() { "(no name)" } else { &p.name }, p.vdom.as_ref().map(|v| format!(" [{v}]")).unwrap_or_default());
+        if is_all(&p.srcaddr) && is_all(&p.dstaddr) && is_all(&p.service) && !p.internet_service && !p.negated {
             c.add(
-                &format!("policy-anyany-{}", p.id),
+                &format!("policy-anyany-{}{vd}", p.id),
                 if p.users.is_empty() { Severity::High } else { Severity::Medium },
                 "Firewall policy",
                 format!("Policy {label} allows all sources, destinations and services"),
@@ -342,25 +509,22 @@ fn policy_checks(c: &mut Ctx) {
         }
         if p.logtraffic == "disable" {
             c.add(
-                &format!("policy-nolog-{}", p.id),
+                &format!("policy-nolog-{}{vd}", p.id),
                 Severity::Medium,
                 "Logging",
                 format!("Policy {label} does not log traffic"),
                 "Without traffic logs you can't troubleshoot or investigate incidents on this rule.",
                 vec!["logtraffic disable".to_string()],
-                Some(vec![
-                    "config firewall policy".into(),
-                    format!("    edit {}", p.id),
-                    "        set logtraffic all".into(),
-                    "    next".into(),
-                    "end".into(),
-                ]),
+                Some(in_vdom(
+                    p.vdom.as_deref(),
+                    vec!["config firewall policy".into(), format!("    edit {}", p.id), "        set logtraffic all".into(), "    next".into(), "end".into()],
+                )),
                 None,
             );
         }
         if wanish(&p.dstintf) && !p.utm && !wanish(&p.srcintf) {
             c.add(
-                &format!("policy-noutm-{}", p.id),
+                &format!("policy-noutm-{}{vd}", p.id),
                 Severity::Low,
                 "Firewall policy",
                 format!("Internet policy {label} has no security profiles"),
@@ -377,10 +541,15 @@ fn policy_checks(c: &mut Ctx) {
     let enabled: Vec<&Policy> = s.policies.iter().filter(|p| p.enabled).collect();
     for (i, later) in enabled.iter().enumerate() {
         for earlier in &enabled[..i] {
-            if earlier.vdom != later.vdom || !earlier.users.is_empty() || earlier.internet_service || earlier.schedule != "always" {
+            if earlier.negated || later.negated || earlier.vdom != later.vdom || !earlier.users.is_empty() || earlier.internet_service || earlier.schedule != "always" {
                 continue;
             }
             let covers = |a: &[String], b: &[String]| is_all(a) || b.iter().all(|x| a.contains(x));
+            // "all" as destination does not match traffic to a virtual IP.
+            let vip = |x: &String| s.names.vips.iter().any(|v| v.name == *x && v.vdom == later.vdom);
+            if later.dstaddr.iter().any(|x| vip(x) && !earlier.dstaddr.contains(x)) {
+                continue;
+            }
             if covers(&earlier.srcintf, &later.srcintf)
                 && covers(&earlier.dstintf, &later.dstintf)
                 && covers(&earlier.srcaddr, &later.srcaddr)
@@ -388,7 +557,7 @@ fn policy_checks(c: &mut Ctx) {
                 && covers(&earlier.service, &later.service)
             {
                 c.add(
-                    &format!("policy-shadow-{}", later.id),
+                    &format!("policy-shadow-{}{}", later.id, suffix(later.vdom.as_deref())),
                     Severity::Medium,
                     "Firewall policy",
                     format!("Policy #{} is shadowed by #{}", later.id, earlier.id),
@@ -408,15 +577,19 @@ fn policy_checks(c: &mut Ctx) {
         }
     }
 
-    if let Some(_live) = &s.live {
+    if s.live.is_some() {
         let unused: Vec<&Policy> = s.policies.iter().filter(|p| p.enabled && p.hit_count == Some(0)).collect();
         if !unused.is_empty() {
+            let up = s.live.as_ref().and_then(|l| l.uptime_s).map(|u| u / 86_400);
             c.add(
                 "policy-zero-hits",
                 Severity::Low,
                 "Cleanup",
-                format!("{} enabled polic{} with zero hits", unused.len(), if unused.len() == 1 { "y has" } else { "ies have" }),
-                "Hit counters reset at reboot, so check the uptime first. Policies that never match are candidates for removal.",
+                format!("{} enabled polic{} zero hits", unused.len(), if unused.len() == 1 { "y has" } else { "ies have" }),
+                match up {
+                    Some(d) => format!("Hit counters start over at a reboot, and this FortiGate has been up for {d} day(s). Policies that never match are candidates for removal{}.", if d < 30 { ", but wait until it has been up for at least a month" } else { "" }),
+                    None => "Hit counters start over at a reboot, so check the uptime first. Policies that never match are candidates for removal.".to_string(),
+                },
                 unused.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
                 None,
                 None,
@@ -533,6 +706,21 @@ fn system_checks(c: &mut Ctx, doc: &ConfigDoc) {
             None,
         );
     }
+    for l in doc.find("vpn ssl settings") {
+        let intf = l.section.values("source-interface").unwrap_or(&[]);
+        if !intf.is_empty() && !l.section.is("status", "disable") {
+            c.add(
+                &format!("sslvpn-active{}", suffix(l.vdom)),
+                Severity::Medium,
+                "VPN",
+                format!("SSL VPN is in use{}", l.vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
+                "SSL VPN has been a frequent target, and tunnel mode is gone from FortiOS 7.6.3. Plan to move users to IPsec with IKEv2, and limit who can reach the portal until then.",
+                vec![format!("listens on {} port {}", intf.join(", "), l.section.get_or("port", "443"))],
+                None,
+                None,
+            );
+        }
+    }
     if doc.first("system ntp").is_some_and(|n| n.is("ntpsync", "disable")) {
         c.add(
             "ntp",
@@ -602,6 +790,18 @@ fn ha_checks(c: &mut Ctx) {
             vec![format!("hbdev {}", h.hbdev.iter().map(|(i, p)| format!("{i} {p}")).collect::<Vec<_>>().join(" "))],
             None,
             None,
+        );
+    }
+    if !h.encryption || !h.authentication {
+        c.add(
+            "ha-plain",
+            Severity::Medium,
+            "High availability",
+            "HA heartbeat is not encrypted and authenticated",
+            "Anyone on the heartbeat network can read or forge cluster messages. Connect the heartbeat ports directly, or on an isolated VLAN, and turn on encryption and authentication. The HA vulnerability from 2026 (CVE-2026-126259) is used from that network.",
+            ev.clone(),
+            Some(vec!["config system ha".into(), "    set authentication enable".into(), "    set encryption enable".into(), "end".into()]),
+            Some("Every member must have the same setting and the same HA password. Do it in a maintenance window: the cluster renegotiates, and heartbeat throughput drops a little."),
         );
     }
     if h.monitor.is_empty() {
@@ -736,6 +936,22 @@ fn wireless_checks(c: &mut Ctx) {
 // ----- VPN ----------------------------------------------------------------------------
 
 fn vpn_checks(c: &mut Ctx) {
+    let fos = c.snap.system.version.as_deref().and_then(FosVersion::find);
+    if fos.is_some_and(|x| x.at_least(7, 6)) {
+        let plain: Vec<String> = c.snap.vpns.iter().filter(|v| v.ike_version == 2 && !v.pqc).map(|v| v.name.clone()).collect();
+        if !plain.is_empty() {
+            c.add(
+                "vpn-pqc",
+                Severity::Info,
+                "VPN",
+                format!("{} IKEv2 tunnel(s) without post-quantum key exchange", plain.len()),
+                "Traffic recorded today could be decrypted by a future quantum computer. FortiOS 7.6 and later can add ML-KEM to IKEv2 (phase 1 `addke1 ml-kem-768`). Both ends must support it.",
+                plain,
+                None,
+                None,
+            );
+        }
+    }
     for v in &c.snap.vpns {
         let weak: Vec<&String> = v
             .proposals
@@ -770,7 +986,7 @@ fn vpn_checks(c: &mut Ctx) {
         if v.ike_version == 1 {
             c.add(
                 &format!("vpn-ikev1-{}", v.name),
-                Severity::Low,
+                if fos.is_some_and(|x| x.at_least(8, 0)) { Severity::Medium } else { Severity::Low },
                 "VPN",
                 format!("IPsec tunnel {} uses IKEv1", v.name),
                 "IKEv2 is more robust and secure. Migrate when the remote side supports it.",
@@ -992,5 +1208,43 @@ end
         assert!(r.findings.iter().all(|f| f.id != "admin-wan-wan1"));
         // Telnet on the LAN is still flagged.
         assert!(r.findings.iter().any(|f| f.id == "admin-cleartext-internal"));
+    }
+
+    fn ids(conf: &str) -> Vec<String> {
+        let d = parse(conf).unwrap();
+        analyze(Some(&d), &Snapshot::from_config(&d, "t")).findings.into_iter().map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn fixes_are_scoped_in_multi_vdom_mode() {
+        let c = "#config-version=FG1H0F-7.4.14-FW-build1-1:opmode=0:vdom=1\nconfig vdom\nedit root\nnext\nedit b\nnext\nend\nconfig global\nconfig system global\n    set admintimeout 60\nend\nend\nconfig vdom\nedit root\nconfig firewall policy\n    edit 1\n        set status disable\n    next\nend\nnext\nend\nconfig vdom\nedit b\nconfig firewall policy\n    edit 1\n        set status disable\n    next\nend\nnext\nend\n";
+        let d = parse(c).unwrap();
+        let r = analyze(Some(&d), &Snapshot::from_config(&d, "t"));
+        let fix = |id: &str| r.findings.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}")).fix.clone().unwrap();
+        assert_eq!(fix("admin-timeout"), ["config global", "    config system global", "        set admintimeout 15", "    end", "end"]);
+        assert_eq!(fix("policy-disabled-b")[..3], ["config vdom", "    edit \"b\"", "        config firewall policy"]);
+        assert_eq!(fix("policy-disabled-root")[3], "            delete 1");
+    }
+
+    #[test]
+    fn shadow_check_knows_vips_and_negation() {
+        let c = |extra: &str, dst: &str| format!("config firewall vip\n    edit \"web\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set srcintf \"a\"\n        set dstintf \"b\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n{extra}    next\n    edit 2\n        set srcintf \"a\"\n        set dstintf \"b\"\n        set srcaddr \"x\"\n        set dstaddr \"{dst}\"\n        set service \"ALL\"\n    next\nend\n");
+        assert!(ids(&c("", "y")).contains(&"policy-shadow-2".to_string()));
+        assert!(!ids(&c("", "web")).contains(&"policy-shadow-2".to_string()));
+        assert!(!ids(&c("        set srcaddr-negate enable\n", "y")).contains(&"policy-shadow-2".to_string()));
+    }
+
+    #[test]
+    fn version_defaults_and_new_checks() {
+        let vpn = "config vpn ipsec phase1-interface\n    edit \"t\"\n    next\nend\n";
+        let old = ids(&format!("#config-version=FGT60F-7.4.14-FW-build1-1:opmode=0\n{vpn}"));
+        assert!(old.contains(&"vpn-ikev1-t".to_string()) && old.contains(&"vpn-dh-t".to_string()));
+        let new = ids(&format!("#config-version=FGT60F-8.0.3-FW-build1-1:opmode=0\n{vpn}"));
+        assert!(!new.iter().any(|i| i == "vpn-ikev1-t" || i == "vpn-dh-t"), "{new:?}");
+        assert!(new.contains(&"vpn-pqc".to_string()));
+        let sw = ids("config switch-controller managed-switch\n    edit \"S1\"\n        config ports\n            edit \"port1\"\n                set vlan \"lan\"\n            next\n            edit \"port2\"\n                set vlan \"lan\"\n                set loop-guard enabled\n            next\n        end\n    next\nend\nconfig system ha\n    set mode a-p\nend\nconfig vpn ssl settings\n    set source-interface \"wan1\"\nend\n");
+        for want in ["switch-loop-S1", "ha-plain", "sslvpn-active"] {
+            assert!(sw.contains(&want.to_string()), "{want}: {sw:?}");
+        }
     }
 }

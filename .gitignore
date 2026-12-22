@@ -8,3 +8,4 @@ src-tauri/gen/
 *.fcl
 .DS_Store
 *.tsbuildinfo
+tests/e2e/out/

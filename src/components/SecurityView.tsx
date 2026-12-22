@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { FormEvent, useState } from "react";
 import { api, AppInfo, errText, HybridPublicKey } from "../api";
+import { server } from "../transport";
 
 export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Promise<void> }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [recipient, setRecipient] = useState("");
 
+  const desktop = info.shell === "desktop";
+  const here = desktop ? "this PC" : "this server";
   const myKey = JSON.stringify(info.public_key);
 
   async function exportBackup(forOther: boolean) {
@@ -45,9 +48,9 @@ export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Pr
         <h2>How your data is protected</h2>
         <ul className="bullets">
           <li>
-            Credentials are stored in an encrypted vault file. Its key is kept by your operating system (Windows Credential
-            Manager with DPAPI, or the macOS Keychain) and tied to your user account, so there is no master password and other
-            users on this PC cannot open it.
+            {desktop
+              ? "Credentials are stored in an encrypted vault file. Its key is kept by your operating system (Windows Credential Manager with DPAPI) and tied to your user account, so there is no master password and other users on this PC cannot open it."
+              : "Credentials are stored in an encrypted vault file. Its key is wrapped with your passphrase (Argon2id) and is only in memory while the vault is unlocked. The vault locks when you press Lock, an hour after the last tab was closed, and when the container restarts."}
           </li>
           <li>
             Data is encrypted with AES-256-GCM. Each save uses a new data key, which is wrapped with a hybrid post-quantum key
@@ -68,29 +71,69 @@ export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Pr
       </div>
 
       <div className="card">
-        <h2>Backup and moving to another PC</h2>
+        <h2>Backup and moving to another computer</h2>
         <p className="muted">
-          The vault key lives in this PC's key store, so keep an encrypted backup. A backup made for this PC can only be opened
-          here. To move to a new PC, copy the new PC's public key into the box below and export a backup for it.
+          Keep an encrypted backup. A backup made for {here} can only be opened here. To move to another FortyCollect (a new PC, or the
+          Docker version), copy its public key into the box below and export a backup for it.
         </p>
         <div className="row">
-          <button className="btn" onClick={() => exportBackup(false)}>Export backup for this PC…</button>
+          <button className="btn" onClick={() => exportBackup(false)}>Export backup for {here}…</button>
           <button className="btn" onClick={importBackup}>Import backup…</button>
         </div>
         <label className="field">
-          <span>This PC's public key (share it with the PC you are moving from)</span>
+          <span>Public key of {here} (paste it into the FortyCollect you are moving from)</span>
           <textarea className="mono small" rows={3} readOnly value={myKey} onFocus={(e) => e.currentTarget.select()} />
         </label>
         <label className="field">
-          <span>Public key of the destination PC</span>
+          <span>Public key of the destination</span>
           <textarea className="mono small" rows={3} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder='{"x25519":"…","mlkem768":"…"}' />
         </label>
         <button className="btn" disabled={!recipient.trim()} onClick={() => exportBackup(true)}>
-          Export backup for that PC…
+          Export backup for that computer…
         </button>
         {msg && <div className="callout callout-ok">{msg}</div>}
         {error && <div className="callout callout-error">{error}</div>}
       </div>
+      {!desktop && <ChangePassphrase />}
     </div>
+  );
+}
+
+function ChangePassphrase() {
+  const [f, setF] = useState({ current: "", next: "", again: "" });
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await server.changePassphrase(f.current, f.next);
+      setF({ current: "", next: "", again: "" });
+      setMsg({ ok: true, text: "The passphrase was changed." });
+    } catch (e) {
+      setMsg({ ok: false, text: errText(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  const field = (k: keyof typeof f, label: string, ac: string) => (
+    <label className="field">
+      <span>{label}</span>
+      <input type="password" autoComplete={ac} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} />
+    </label>
+  );
+  return (
+    <form className="card" onSubmit={submit}>
+      <h2>Change the passphrase</h2>
+      <div className="grid3">
+        {field("current", "Current passphrase", "current-password")}
+        {field("next", "New passphrase", "new-password")}
+        {field("again", "Repeat the new one", "new-password")}
+      </div>
+      <button className="btn" disabled={busy || !f.current || !f.next || f.next !== f.again}>
+        {busy ? "Changing…" : "Change passphrase"}
+      </button>
+      {msg && <div className={`callout ${msg.ok ? "callout-ok" : "callout-error"}`} style={{ marginTop: 12 }}>{msg.text}</div>}
+    </form>
   );
 }

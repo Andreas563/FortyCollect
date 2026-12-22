@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod config;
+pub mod firmware;
 pub mod model;
 pub mod version;
 pub mod diff;

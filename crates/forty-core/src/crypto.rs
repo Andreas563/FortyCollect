@@ -203,7 +203,7 @@ pub fn wrap_key(key: &SymKey, recipient: &HybridPublicKey) -> Result<WrappedKey>
     let ek = EncapsulationKey::new_from_slice(&recipient.mlkem768)
         .map_err(|_| Error::Crypto("bad ML-KEM public key"))?;
 
-    let eph = StaticSecret::random_from_rng(OsRng);
+    let eph = StaticSecret::from(random_bytes::<32>());
     let eph_pub = XPublic::from(&eph);
     let ss_x = eph.diffie_hellman(&rx);
     if !ss_x.was_contributory() {

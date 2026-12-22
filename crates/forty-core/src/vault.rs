@@ -418,6 +418,69 @@ impl Vault {
         self.save()
     }
 
+    /// Add a device with one call, or update the one that already has this
+    /// address, so that trying again never makes a second copy. The customer
+    /// and site are found by name or created. Nothing is saved when the input
+    /// is invalid.
+    pub fn quick_add(&mut self, customer: &str, site: &str, input: DeviceInput) -> Result<Uuid> {
+        let before = self.data.clone();
+        let r = self.quick_add_inner(customer, site, input);
+        if r.is_err() {
+            self.data = before;
+        }
+        r
+    }
+
+    fn quick_add_inner(&mut self, customer: &str, site: &str, mut input: DeviceInput) -> Result<Uuid> {
+        let cname = validate_name("Customer name", customer)?;
+        let sname = validate_name("Site name", site)?;
+        let host = validate_host(&input.host)?;
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        let found = self.data.customers.iter().flat_map(|c| c.sites.iter().map(move |s| (c, s))).flat_map(|(c, s)| s.devices.iter().map(move |d| (c, s, d))).find(|(c, s, d)| {
+            same(&d.host, &host) && same(&c.name, &cname) && same(&s.name, &sname) && input.ssh_port.is_none_or(|p| p == d.ssh_port)
+        });
+        if let Some(d) = found.map(|(_, _, d)| d) {
+            input.name = d.name.clone();
+            input.vdom = input.vdom.or_else(|| d.vdom.clone());
+            let id = d.id;
+            self.update_device(id, input)?;
+            return Ok(id);
+        }
+        let ci = match self.data.customers.iter().position(|c| same(&c.name, &cname)) {
+            Some(i) => i,
+            None => {
+                self.data.customers.push(Customer { id: Uuid::new_v4(), name: cname, notes: String::new(), sites: vec![] });
+                self.data.customers.len() - 1
+            }
+        };
+        let sites = &mut self.data.customers[ci].sites;
+        let site_id = match sites.iter().find(|s| same(&s.name, &sname)) {
+            Some(s) => s.id,
+            None => {
+                let id = Uuid::new_v4();
+                sites.push(Site { id, name: sname, notes: String::new(), devices: vec![] });
+                id
+            }
+        };
+        if input.name.trim().is_empty() {
+            input.name = host;
+        }
+        self.add_device(site_id, input)
+    }
+
+    /// Use the FortiGate's own hostname while the device is still named after
+    /// its address (added with one click).
+    pub fn name_from_hostname(&mut self, id: Uuid, hostname: &str) -> Result<bool> {
+        let name = validate_name("Device name", hostname)?;
+        let d = self.device_mut(id)?;
+        if d.name != d.host || d.name == name {
+            return Ok(false);
+        }
+        d.name = name;
+        self.save()?;
+        Ok(true)
+    }
+
     pub fn delete_device(&mut self, id: Uuid) -> Result<()> {
         for c in &mut self.data.customers {
             for s in &mut c.sites {
@@ -694,5 +757,22 @@ mod tests {
         let mut i = input("fw");
         i.host = "10.0.0.1; rm -rf".into();
         assert!(v.add_device(s, i).is_err());
+    }
+
+    #[test]
+    fn quick_add_creates_reuses_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().join("v.fcv"), RootSecret::generate()).unwrap();
+        let input = |host: &str, pw: &str| DeviceInput { host: host.into(), ssh_username: Some("admin".into()), ssh_password: Some(Secret::new(pw)), ..Default::default() };
+        let a = v.quick_add("Acme", "HQ", input("10.0.0.1", "one")).unwrap();
+        // The same address again updates the login instead of adding a copy.
+        assert_eq!(v.quick_add("acme ", "hq", input("10.0.0.1", "two")).unwrap(), a);
+        assert_eq!(v.device(a).unwrap().credentials.ssh_password.as_ref().unwrap().expose(), "two");
+        assert_ne!(v.quick_add("Other", "HQ", input("10.0.0.1", "x")).unwrap(), a, "overlapping addresses at another customer are separate");
+        assert!(v.quick_add("New", "S", input("bad host!", "x")).is_err());
+        assert_eq!(v.summary().len(), 2, "a refused input leaves nothing behind");
+        assert!(v.name_from_hostname(a, "fw-hq").unwrap());
+        assert!(!v.name_from_hostname(a, "again").unwrap());
+        assert_eq!(v.device(a).unwrap().name, "fw-hq");
     }
 }

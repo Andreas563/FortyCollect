@@ -151,7 +151,6 @@ export const api = {
   guardArm: (minutes: number) => call<Mode>("guard_arm", { minutes }),
   guardDisarm: () => call<Mode>("guard_disarm"),
   cliClassify: (line: string) => call<CliClass>("cli_classify", { line }),
-  writePending: () => call<StagedWrite[]>("write_pending"),
   writeStage: (deviceId: string, action: WriteAction, reason: string) =>
     call<StagedWrite>("write_stage", { deviceId, action, reason }),
   writeCancel: (id: string) => call<void>("write_cancel", { id }),
@@ -622,7 +621,6 @@ export const net = {
   revisionDiff: (deviceId: string, from: string, to: string) => call<SectionDiff[]>("revision_diff", { deviceId, from, to }),
   revisionText: (deviceId: string, id: string) => call<string>("revision_text", { deviceId, id }),
   deviceTrust: (deviceId: string, channel: string, fingerprint: string) => call<void>("device_trust", { deviceId, channel, fingerprint }),
-  deviceUntrust: (deviceId: string, channel: string) => call<void>("device_untrust", { deviceId, channel }),
   sessionsFetch: (deviceId: string, filter: SessionFilter) => call<SessionsOutcome>("sessions_fetch", { deviceId, filter }),
   cliRead: (deviceId: string, command: string) => call<CliOutcome>("cli_read", { deviceId, command }),
   clientsFetch: (deviceId: string) => call<Fetched<ClientsReport>>("clients_fetch", { deviceId }),

@@ -142,10 +142,6 @@ pub fn guard_disarm(app: &App) -> CmdResult<Mode> {
     })
 }
 
-pub fn write_pending(app: &App) -> CmdResult<Vec<StagedWrite>> {
-    with_core(app, |c| Ok(c.guard.pending()))
-}
-
 pub fn write_stage(app: &App, device_id: Uuid, action: WriteAction, reason: String) -> CmdResult<StagedWrite> {
     with_core(app, |c| {
         let target = c.vault.target(device_id)?;
@@ -201,4 +197,3 @@ pub fn drafts_set(app: &App, drafts: Vec<forty_core::vault::Draft>) -> CmdResult
 pub fn audit_read(app: &App) -> CmdResult<AuditReport> {
     with_core(app, |c| c.audit.read_all())
 }
-

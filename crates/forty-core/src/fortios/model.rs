@@ -431,10 +431,6 @@ pub fn device_model_from_serial(sn: &str) -> String {
     sn.chars().take(6).collect()
 }
 
-fn strs(v: &[String]) -> Vec<String> {
-    v.to_vec()
-}
-
 fn parse_u32(s: Option<&str>, default: u32) -> u32 {
     s.and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -490,7 +486,7 @@ impl Snapshot {
                     mode,
                     group_name: h.get("group-name").map(str::to_string),
                     hbdev: hb.chunks(2).map(|c| (c[0].clone(), c.get(1).and_then(|p| p.parse().ok()).unwrap_or(0))).collect(),
-                    monitor: h.values("monitor").map(strs).unwrap_or_default(),
+                    monitor: h.values("monitor").map(<[String]>::to_vec).unwrap_or_default(),
                     session_pickup: h.is("session-pickup", "enable"),
                     override_enabled: h.is("override", "enable"),
                     priority: parse_u32(h.get("priority"), 128),
@@ -512,10 +508,10 @@ impl Snapshot {
                 role: r.get_or("role", "undefined").to_string(),
                 ip: ip_mask(&r),
                 mode: r.get_or("mode", "static").to_string(),
-                allowaccess: strs(r.values("allowaccess")),
+                allowaccess: r.values("allowaccess").to_vec(),
                 vlanid: r.get("vlanid").and_then(|v| v.parse().ok()),
                 parent: r.get("interface").map(str::to_string),
-                members: strs(r.values("member")),
+                members: r.values("member").to_vec(),
                 status_up: !r.is("status", "down"),
                 description: r.get("description").map(str::to_string),
                 fortilink: r.is("fortilink", "enable"),
@@ -547,8 +543,8 @@ impl Snapshot {
             .iter()
             .filter_map(|k| r.get(k).map(|v| format!("{k}: {v}")))
             .collect();
-            let mut users = strs(r.values("groups"));
-            users.extend(strs(r.values("users")));
+            let mut users = r.values("groups").to_vec();
+            users.extend(r.values("users").to_vec());
             s.policies.push(Policy {
                 id: r.key.parse().unwrap_or(0),
                 seq,
@@ -556,19 +552,19 @@ impl Snapshot {
                 name: r.get_or("name", "").to_string(),
                 enabled: !r.is("status", "disable"),
                 action: r.get_or("action", "deny").to_string(),
-                srcintf: strs(r.values("srcintf")),
-                dstintf: strs(r.values("dstintf")),
+                srcintf: r.values("srcintf").to_vec(),
+                dstintf: r.values("dstintf").to_vec(),
                 srcaddr: {
-                    let mut v = strs(r.values("srcaddr"));
-                    v.extend(strs(r.values("internet-service-src-name")));
+                    let mut v = r.values("srcaddr").to_vec();
+                    v.extend(r.values("internet-service-src-name").to_vec());
                     v
                 },
                 dstaddr: {
-                    let mut v = strs(r.values("dstaddr"));
-                    v.extend(strs(r.values("internet-service-name")));
+                    let mut v = r.values("dstaddr").to_vec();
+                    v.extend(r.values("internet-service-name").to_vec());
                     v
                 },
-                service: strs(r.values("service")),
+                service: r.values("service").to_vec(),
                 internet_service: r.is("internet-service", "enable") || r.is("internet-service-src", "enable"),
                 users,
                 negated: ["srcaddr-negate", "dstaddr-negate", "service-negate", "internet-service-negate", "internet-service-src-negate"].iter().any(|k| r.is(k, "enable")),
@@ -594,8 +590,8 @@ impl Snapshot {
                             name: pr.key.to_string(),
                             description: pr.get("description").map(str::to_string),
                             native_vlan: pr.get("vlan").map(str::to_string),
-                            allowed_vlans: strs(pr.values("allowed-vlans")),
-                            untagged_vlans: strs(pr.values("untagged-vlans")),
+                            allowed_vlans: pr.values("allowed-vlans").to_vec(),
+                            untagged_vlans: pr.values("untagged-vlans").to_vec(),
                             allowed_vlans_all: pr.is("allowed-vlans-all", "enable"),
                             security_policy: pr.get("port-security-policy").map(str::to_string),
                             admin_up: !pr.is("status", "down"),
@@ -626,7 +622,7 @@ impl Snapshot {
                 if let Some(rs) = r.sub(&format!("radio-{i}")) {
                     let mode = rs.get_or("mode", "ap").to_string();
                     let band = rs.values("band").map(|b| b.join(" ")).unwrap_or_default();
-                    let mut ssids = rs.values("vaps").map(strs).unwrap_or_default();
+                    let mut ssids = rs.values("vaps").map(<[String]>::to_vec).unwrap_or_default();
                     for k in ["vap1", "vap2", "vap3", "vap4", "vap5", "vap6", "vap7", "vap8"] {
                         if let Some(v) = rs.get(k) {
                             if !ssids.iter().any(|s| s == v) {
@@ -638,7 +634,7 @@ impl Snapshot {
                         id: i,
                         band,
                         mode,
-                        channels: rs.values("channel").map(strs).unwrap_or_default(),
+                        channels: rs.values("channel").map(<[String]>::to_vec).unwrap_or_default(),
                         width: rs.get("channel-bonding").map(str::to_string),
                         darrp: rs.is("darrp", "enable"),
                         auto_power: rs.is("auto-power-level", "enable"),
@@ -689,8 +685,8 @@ impl Snapshot {
                 interface: r.get("interface").map(str::to_string),
                 remote_gw: r.get("remote-gw").map(str::to_string),
                 ike_version: parse_u32(r.get("ike-version"), if fos8 { 2 } else { 1 }) as u8,
-                proposals: strs(r.values("proposal")),
-                dhgrp: if r.values("dhgrp").is_empty() { default_dh.iter().map(|g| g.to_string()).collect() } else { strs(r.values("dhgrp")) },
+                proposals: r.values("proposal").to_vec(),
+                dhgrp: if r.values("dhgrp").is_empty() { default_dh.iter().map(|g| g.to_string()).collect() } else { r.values("dhgrp").to_vec() },
                 kind: r.get_or("type", "static").to_string(),
                 dpd: r.get_or("dpd", "on-demand").to_string(),
                 pqc: (1..=7).any(|i| r.values(&format!("addke{i}")).iter().any(|v| v.starts_with("ml-kem") || v.starts_with("kyber"))),

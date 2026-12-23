@@ -960,7 +960,7 @@ fn vpn_checks(c: &mut Ctx) {
         let weak: Vec<&String> = v
             .proposals
             .iter()
-            .filter(|p| p.contains("des-") && !p.contains("3des") || p.starts_with("des") || p.contains("3des") || p.ends_with("md5") || p.ends_with("sha1"))
+            .filter(|p| p.contains("des") || p.ends_with("md5") || p.ends_with("sha1"))
             .collect();
         if !weak.is_empty() {
             c.add(

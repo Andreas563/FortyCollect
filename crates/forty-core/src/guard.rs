@@ -166,12 +166,6 @@ impl Guard {
         self.pending.drain().map(|(_, v)| v).collect()
     }
 
-    pub fn pending(&self) -> Vec<StagedWrite> {
-        let mut v: Vec<_> = self.pending.values().cloned().collect();
-        v.sort_by_key(|s| s.created_at);
-        v
-    }
-
     pub fn stage(&mut self, target: Target, action: WriteAction, reason: &str) -> Result<StagedWrite> {
         self.stage_at(target, action, reason, OffsetDateTime::now_utc())
     }
@@ -638,7 +632,7 @@ mod tests {
         let s = g.stage(target(), cli(), "test").unwrap();
         assert!(matches!(g.confirm(s.id, &s.digest), Err(Error::ReadOnly(_))));
         // Still pending after a refused confirm.
-        assert_eq!(g.pending().len(), 1);
+        assert_eq!(g.pending.len(), 1);
     }
 
     #[test]

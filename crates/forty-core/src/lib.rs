@@ -11,6 +11,7 @@ pub mod guard;
 pub mod keystore;
 pub mod passphrase;
 pub mod redact;
+pub mod report;
 pub mod revisions;
 pub mod vault;
 

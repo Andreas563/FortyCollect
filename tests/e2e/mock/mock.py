@@ -65,8 +65,15 @@ def aps():
     return [ap("FP231FTF00000001", "AP-Reception", 14, 78, -82, "port1"), ap("FP231FTF00000002", "AP-Warehouse", 3, 22, -94, "port2")]
 
 
-def sessions():
+def sessions(vd, fam):
     out = []
+    if vd == "guest":
+        v4 = [{"proto": "udp", "saddr": f"10.0.20.{5 + i}", "sport": 50000 + i, "daddr": "192.0.2.53", "dport": 53, "srcintf": "guest20", "dstintf": "wan1", "policyid": 1, "duration": 3, "expiry": 170, "sentbyte": 70, "rcvdbyte": 200, "sentpkt": 1, "rcvdpkt": 1} for i in range(4)]
+        return v4 if fam != "ipv6" else []
+    if fam != "ipv4":
+        out.append({"proto": "tcp", "saddr": "2001:db8:10::25", "sport": 51000, "daddr": "2001:db8:ffff::80", "dport": 443, "srcintf": "lan", "dstintf": "wan1", "policyid": 1, "duration": 12, "expiry": 3590, "sentbyte": 10**9, "rcvdbyte": 4000, "sentpkt": 9, "rcvdpkt": 12, "snaddr": "::"})
+    if fam == "ipv6":
+        return out
     for i in range(60):
         out.append({"proto": "tcp", "saddr": f"10.0.10.{20 + i % 6}", "sport": 40000 + i, "daddr": "203.0.113.50" if i % 2 else "192.0.2.80", "dport": 443 if i % 3 else 80, "srcintf": "lan", "dstintf": "wan1", "policyid": 1 if i % 4 else 2, "duration": 20 + i, "expiry": 3600 - i, "sentbyte": 900 * i, "rcvdbyte": 12000 * i, "sentpkt": i, "rcvdpkt": 2 * i, "snaddr": "198.51.100.2", "apps": [{"id": 1, "name": "HTTPS.BROWSER"}], "country": "Reserved"})
     return out
@@ -144,9 +151,10 @@ def monitor(path, q):
         return {"success": True, "policy_id": pid} if pid else {"success": False, "error_code": 0}
     new = VER >= (7, 6, 0)
     if path == ("firewall/sessions" if new else "firewall/session"):
-        s = sessions()
-        src = g("srcaddr" if new else "source")
-        s = [x for x in s if not src or x["saddr"] == src]
+        # 7.4 has no `firewall/sessions` here, and 8.0 ignores the address filter.
+        s = sessions(g("vdom") or "root", g("ip_version") or "ipv4")
+        src = (g("srcaddr") or g("srcaddr6")) if new else g("source")
+        s = [x for x in s if not src or VER >= (8, 0, 0) or x["saddr"] == src]
         start = int(g("start") or 0)
         return {"details": s[start:start + int(g("count") or 20)], "summary": {"total": len(s)}}
     if path == "user/device/query":
@@ -333,6 +341,10 @@ class Cli:
             self.out(f'Routing table for VRF=0\nRouting entry for {net}\n  Known via "static", distance 1, metric 0, best\n  * ' + (f"{gw}, via {intf}\n" if gw else f"directly connected, {intf}\n"))
         elif cmd.startswith("diagnose switch-controller switch-info lldp"):
             self.out("Capability codes:\n\tR:Router, B:Bridge\n\n  Portname  Status   Device-name        TTL   Capability  MED-type  Port-ID\n  __________  _______  _________  ____  __________  ________  _______\n  port1     Up       AP-Reception       120   WBR         Network   lan1\n")
+        elif cmd == "get system session list":
+            self.out("PROTO   EXPIRE SOURCE           SOURCE-NAT       DESTINATION      DESTINATION-NAT\ntcp     3594   10.0.10.20:52345  198.51.100.2:52345    203.0.113.50:443      -\n")
+        elif cmd == "diagnose sys session6 list":
+            await self.paged("session6 info: proto=6 proto_state=01 duration=2 expire=3597 timeout=3600 flags=00000000 sockport=0 sockflag=0 use=3\nstatistic(bytes/packets/allow_err): org=152/2/0 reply=152/2/0 tuples=2\nhook=pre dir=org act=noop 2001:db8:10::25:59145 ->2001:db8:ffff::80:80(:::0)\nhook=post dir=reply act=noop 2001:db8:ffff::80:80 ->2001:db8:10::25:59145(:::0)\nmisc=0 policy_id=1 auth_info=0 chk_client_info=0 vd=0 serial=0000027a\ntotal session6 1\n")
         elif w[0] in ("diagnose", "get", "execute"):
             self.out(f"mock output of: {cmd}\n")
         else:

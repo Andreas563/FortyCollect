@@ -284,7 +284,7 @@ impl RestClient {
     }
 }
 
-pub struct Answers(HashMap<String, Result<Value, NetError>>);
+pub struct Answers(pub(crate) HashMap<String, Result<Value, NetError>>);
 
 impl Answers {
     /// The answer for a path that was asked for with [`RestClient::get_many`].

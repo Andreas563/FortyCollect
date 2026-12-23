@@ -63,14 +63,23 @@ function pickFile(accept: string): Promise<File | null> {
 /** Returns where the backup went, or null when cancelled. */
 export async function backupExport(recipient?: HybridPublicKey): Promise<string | null> {
   if (isDesktop) return invoke<string | null>("backup_export", { recipient: recipient ?? null });
-  const blob = await (await post("/api/backup-export", JSON.stringify({ recipient: recipient ?? null }))).blob();
+  return download(await (await post("/api/backup-export", JSON.stringify({ recipient: recipient ?? null }))).blob(), "FortyCollect-backup.fcb");
+}
+
+function download(blob: Blob, name: string): string {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "FortyCollect-backup.fcb";
+  a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
-  return "your browser's download folder (FortyCollect-backup.fcb)";
+  return `your browser's download folder (${name})`;
+}
+
+/** Save the previewed report. Returns where it went, or null when cancelled. */
+export async function reportSave(html: string, fileName: string): Promise<string | null> {
+  if (isDesktop) return invoke<string | null>("report_save", { html, fileName });
+  return download(new Blob([html], { type: "text/html" }), fileName);
 }
 
 export async function backupImport(): Promise<boolean> {

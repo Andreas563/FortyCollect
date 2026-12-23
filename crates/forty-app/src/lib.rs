@@ -158,6 +158,7 @@ pub async fn rpc(app: &App, cmd: &str, args: Value) -> CmdResult<Value> {
         "device_diagnose" => out(net::device_diagnose(app, a.get("deviceId")?).await?),
         "snapshot_list" => out(net::snapshot_list(app)),
         "snapshot_get" => net::snapshot_get(app, a.get("id")?),
+        "customer_report" => out(net::customer_report(app, a.get("id")?, a.get("options")?)?),
         "snapshot_remove" => {
             net::snapshot_remove(app, a.get("id")?);
             Ok(Value::Null)

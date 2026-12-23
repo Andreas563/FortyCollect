@@ -53,6 +53,17 @@ async fn backup_import(handle: AppHandle, app: Shared<'_>) -> CmdResult<bool> {
     Ok(true)
 }
 
+/// Save the customer report exactly as it was previewed.
+#[tauri::command]
+async fn report_save(handle: AppHandle, html: String, file_name: String) -> CmdResult<Option<String>> {
+    let Some(path) = handle.dialog().file().set_file_name(file_name).add_filter("Web page", &["html"]).blocking_save_file() else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    forty_core::vault::atomic_write(&path, html.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
 /// Open a FortiGate configuration file (backup or `show` output) and analyse
 /// it offline. Nothing is sent anywhere; the file is not copied.
 #[tauri::command]
@@ -106,7 +117,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![rpc, backup_export, backup_import, config_import, updater::update_status, updater::update_set_auto, updater::update_check, updater::update_install])
+        .invoke_handler(tauri::generate_handler![rpc, backup_export, backup_import, config_import, report_save, updater::update_status, updater::update_set_auto, updater::update_check, updater::update_install])
         .run(tauri::generate_context!())
         .expect("error while running FortyCollect");
 }

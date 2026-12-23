@@ -16,10 +16,23 @@ fn is_secret_name(name: &str) -> bool {
         || n.ends_with("secret")
         || n.ends_with("pwd")
         || n.ends_with("token")
+        || (n.ends_with("-key") && !n.contains("public"))
         || n.contains("private-key")
         || n.ends_with("authkey")
         || n.ends_with("enckey")
-        || matches!(n.as_str(), "key" | "api-key" | "apikey" | "access-key" | "psk" | "pre-shared-key")
+        || matches!(n.as_str(), "key" | "apikey" | "key-string" | "psk" | "pre-shared-key")
+}
+
+/// Is this the table of SNMP v1/v2c communities, by config or API path? The
+/// name of a community is its password.
+fn is_communities(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("snmp") && p.contains("community") || p.trim() == "community" || p.contains("/wireless-controller/snmp")
+}
+
+/// Is setting `name` of an object in the config section `section` a secret?
+pub fn is_secret_field(section: &str, name: &str) -> bool {
+    is_secret_name(name) || (name == "name" && is_communities(section))
 }
 
 fn is_plain_choice(v: &str) -> bool {
@@ -41,7 +54,8 @@ fn quote_open(s: &str) -> bool {
 }
 
 /// Where the secret value starts in one line, if the line holds one.
-fn secret_at(line: &str) -> Option<usize> {
+fn secret_at(line: &str, communities: bool) -> Option<usize> {
+    let is_secret_name = |n: &str| is_secret_name(n) || (communities && n == "name");
     if let Some(i) = line.find(" ENC ") {
         return Some(i + 5);
     }
@@ -49,7 +63,7 @@ fn secret_at(line: &str) -> Option<usize> {
         return Some(i + 12);
     }
     // `set psksecret value`, also after an echoed prompt.
-    let set = if line.trim_start().starts_with("set ") { Some(line.len() - line.trim_start().len()) } else { line.find("# set ").map(|i| i + 2) };
+    let set = if line.trim_start().starts_with("set ") { Some(line.len() - line.trim_start().len()) } else { line.find("# set ").or_else(|| line.find("$ set ")).map(|i| i + 2) };
     if let Some(i) = set {
         let rest = line[i + 4..].trim_start();
         let start = line.len() - rest.len();
@@ -74,6 +88,10 @@ pub fn redact(text: &str) -> String {
         Key,
     }
     let mut state = In::Text;
+    // How deep the line is inside a table of SNMP communities.
+    let mut depth = 0usize;
+    // The same for a request to the API, or its answer.
+    let api = text.lines().any(|l| l.contains("/api/v2/") && is_communities(l)) || (text.contains("\"system.snmp\"") && text.contains("\"community\""));
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (l, end) = match line.strip_suffix('\n') {
@@ -95,13 +113,22 @@ pub fn redact(text: &str) -> String {
             }
             In::Text => {}
         }
+        // The command itself, without an echoed prompt.
+        let cmd = l.rsplit_once("# ").or_else(|| l.rsplit_once("$ ")).map_or(l, |x| x.1).trim();
+        if let Some(path) = cmd.strip_prefix("config ") {
+            if depth > 0 || is_communities(path) {
+                depth += 1;
+            }
+        } else if cmd == "end" {
+            depth = depth.saturating_sub(1);
+        }
         if let Some(i) = l.find("-----BEGIN").filter(|_| l.contains("PRIVATE KEY")) {
             if !l.contains("-----END") {
                 state = In::Key;
             }
             out.push_str(&l[..i]);
             out.push_str(MASK);
-        } else if let Some(i) = secret_at(l) {
+        } else if let Some(i) = secret_at(l, depth > 0 || api) {
             if quote_open(&l[i..]) {
                 state = In::Quoted;
             }
@@ -138,6 +165,20 @@ mod tests {
         assert_eq!(redact("\"password\": \"é\""), "\"password\": ********");
         assert_eq!(redact("{\"name\":\"a\",\"password\":null,\"psksecret\":\"x,y\"}"), "{\"name\":\"a\",\"password\":null,\"psksecret\":********");
         assert_eq!(redact("{\"status\":\"error\",\"password\":\"\"}"), "{\"status\":\"error\",\"password\":\"\"}");
+    }
+
+    #[test]
+    fn hides_snmp_communities() {
+        let t = "config system snmp community\n    edit 1\n        set name \"LEAK\"\n        config hosts\n            edit 1\n                set ip 10.0.0.1\n            next\n        end\n        set name LEAK\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"shown\"\n";
+        let r = redact(t);
+        assert!(!r.contains("LEAK") && r.contains("set name \"shown\"") && r.contains("set ip 10.0.0.1"), "{r}");
+        assert!(!redact("fw # config wireless-controller snmp\nfw (snmp) # config community\nfw (community) # edit 1\nfw (1) # set name LEAK\n").contains("LEAK"));
+        let r = redact("POST https://fw:443/api/v2/cmdb/system.snmp/community?vdom=root\n\n{\n  \"id\": 1,\n  \"name\": \"LEAK\"\n}");
+        assert!(!r.contains("LEAK") && r.contains("\"id\": 1"), "{r}");
+        assert!(!redact("{\"results\":[{\"id\":1,\"name\":\"LEAK\"}],\"path\":\"system.snmp\",\"name\":\"community\"}").contains("LEAK"));
+        assert!(!redact("fw $ config system snmp community\nfw (community) $ edit 1\nfw (1) $ set name LEAK\n").contains("LEAK"));
+        assert_eq!(redact("POST https://fw:443/api/v2/cmdb/firewall/address\n{\n  \"name\": \"a\"\n}"), "POST https://fw:443/api/v2/cmdb/firewall/address\n{\n  \"name\": \"a\"\n}");
+        assert_eq!(redact("set key-string abc\nset authentication-key abc\nset ssh-public-key \"ssh-rsa A\""), "set key-string ********\nset authentication-key ********\nset ssh-public-key \"ssh-rsa A\"");
     }
 
     /// Every mix of the pieces the masking looks for and odd text around them.

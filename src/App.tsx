@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, AppInfo, CustomerSummary, DeviceSummary, errText, Mode, net, SnapshotListItem, SnapshotView, StagedWrite } from "./api";
 import { AuditView } from "./components/AuditView";
 import { BestPractice } from "./components/BestPractice";
+import { CustomerReport } from "./components/CustomerReport";
 import { Clients } from "./components/Clients";
 import { Firmware } from "./components/Firmware";
 import { Gate } from "./components/Gate";
@@ -46,6 +47,7 @@ type View =
   | "sessions"
   | "logs"
   | "practice"
+  | "report"
   | "revisions"
   | "troubleshoot"
   | "audit"
@@ -63,6 +65,7 @@ const DEVICE_VIEWS: [View, string][] = [
   ["sessions", "Sessions"],
   ["logs", "Logs"],
   ["practice", "Best practice"],
+  ["report", "Customer report"],
   ["firmware", "Firmware & upgrade"],
   ["revisions", "Config revisions"],
   ["path", "Path check"],
@@ -406,6 +409,7 @@ function Shell() {
         {active && view === "sessions" && <Sessions v={active} label={deviceLabel} />}
         {active && view === "logs" && <Logs v={active} label={deviceLabel} />}
         {active && view === "practice" && <BestPractice v={active} label={deviceLabel} />}
+        {active && view === "report" && <CustomerReport key={active.id} v={active} customer={active.device_id ? (labelOf(active.device_id, "").split(" / ")[0] ?? "") : ""} />}
         {active && view === "revisions" && <Revisions key={active.id} v={active} />}
         {active && view === "troubleshoot" && <Troubleshoot v={active} label={deviceLabel} />}
         {view === "audit" && <AuditView />}

@@ -490,6 +490,9 @@ pub fn clean_paging(text: &str) -> String {
     out
 }
 
+/// Marks output that was cut off by a time limit.
+pub const STOPPED: &str = "(stopped by FortyCollect:";
+
 /// Type one command, page through `--More--`, and return what it printed. With
 /// a `limit`, a command that is still running then returns what it has.
 async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str, progress: Option<&crate::Progress>, limit: Option<Duration>) -> Result<String, NetError> {
@@ -505,7 +508,7 @@ async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, comman
                 return match limit {
                     Some(l) if !buf.is_empty() => {
                         let text = clean_paging(&String::from_utf8_lossy(&buf));
-                        Ok(format!("{}\n(stopped by FortyCollect: the command had not finished after {} s)\n", cut_output(&text, command).trim_end(), l.as_secs()))
+                        Ok(format!("{}\n{STOPPED} the command had not finished after {} s)\n", cut_output(&text, command).trim_end(), l.as_secs()))
                     }
                     _ => Err(NetError::Timeout),
                 }

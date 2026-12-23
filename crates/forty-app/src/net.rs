@@ -19,7 +19,7 @@ use forty_net::collect::collect_live;
 use forty_net::health::{self, HealthReport};
 use forty_net::pathcheck::{self, PathQuery, PathReport};
 use forty_net::rest::RestClient;
-use forty_net::sessions::{self, SessionFilter, SessionReport};
+use forty_net::sessions::{self, SessionFilter, SessionReport, Table};
 use forty_net::ssh::{may_fail, ScriptRun, SshAuth, SshSession};
 use forty_net::NetError;
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,19 @@ pub fn snapshot_get(app: &App, id: String) -> CmdResult<serde_json::Value> {
 
 pub fn snapshot_remove(app: &App, id: String) {
     app.snaps.0.lock().unwrap().remove(&id);
+}
+
+#[derive(Serialize)]
+pub struct CustomerReport {
+    html: String,
+    file_name: String,
+}
+
+/// The customer report, for the preview. What is saved is this same text.
+pub fn customer_report(app: &App, id: String, options: forty_core::report::Options) -> CmdResult<CustomerReport> {
+    let m = app.snaps.0.lock().unwrap();
+    let s = m.get(&id).ok_or("snapshot not found")?;
+    Ok(CustomerReport { html: forty_core::report::html(&s.snapshot, &s.report, &options), file_name: forty_core::report::file_name(&s.snapshot) })
 }
 
 /// Open a FortiGate configuration file (backup or `show` output) and analyse
@@ -429,33 +442,68 @@ pub fn device_trust(app: &App, device_id: Uuid, channel: String, fingerprint: St
 
 pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -> CmdResult<Outcome<SessionData>> {
     let (dev, _) = device_copy(app, device_id)?;
-    let snap = || snapshot_of(app, device_id);
+    let snap = snapshot_of(app, device_id);
+    let known: &[String] = snap.as_ref().filter(|s| s.system.vdom_mode).map(|s| s.system.vdoms.as_slice()).unwrap_or_default();
+    let vdoms = match filter.vdom.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) if known.iter().any(|k| k == v) => vec![v.to_string()],
+        Some(v) => return Err(format!("this FortiGate has no VDOM `{v}`")),
+        None => known.to_vec(),
+    };
+    let done = |t: Table| Ok(Outcome::Ok(SessionData { report: sessions::analyse(t, snap.as_deref()) }));
     let rest_err = match rest_for(&dev) {
-        Some(Ok(rest)) => match sessions::fetch(&rest, &filter).await {
-            Ok((list, total)) => return Ok(Outcome::Ok(SessionData { report: sessions::analyse(list, total, snap().as_deref()) })),
+        Some(Ok(rest)) => match sessions::fetch(&rest, &filter, &vdoms).await {
+            Ok(t) => return done(t),
             Err(e @ NetError::NotFound { .. }) => Some(e.to_string()),
             Err(e) => return Ok(e.into()),
         },
         Some(Err(e)) => return Ok(e.into()),
         None => None,
     };
-    // SSH fallback: `get system session list` (fewer details, no byte counts).
+    // SSH fallback, with fewer details.
     match ssh_for(&dev).await {
         Some(Ok(s)) => {
-            let out = s.read("get system session list").await;
+            let r = sessions_over_ssh(&s, &filter, &vdoms).await;
             s.close().await;
-            match out {
-                Ok(t) => {
-                    let list = sessions::parse_session_list(&t, &filter);
-                    Ok(Outcome::Ok(SessionData { report: sessions::analyse(list, None, snap().as_deref()) }))
-                }
-                Err(e) => Ok(Outcome::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
+            match r {
+                Ok(t) => done(t),
+                Err(e) => Ok(Outcome::failed(format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()))),
             }
         }
         Some(Err(e)) => Ok(e.into()),
-        None => Ok(Outcome::Failed {
-            message: rest_err.unwrap_or_else(|| "the session view needs a REST API token or SSH login for this FortiGate".into()),
-        }),
+        None => Ok(Outcome::failed(rest_err.unwrap_or_else(|| "the session view needs a REST API token or SSH login for this FortiGate".into()))),
+    }
+}
+
+/// Longest time to read one session list over SSH. A big table takes minutes
+/// on the console, so the first part of it is shown then.
+const LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn sessions_over_ssh(s: &SshSession, filter: &SessionFilter, vdoms: &[String]) -> Result<Table, NetError> {
+    let mut t = Table::default();
+    let mut first_err = None;
+    let mut read = 0;
+    let scopes: Vec<Option<&str>> = if vdoms.is_empty() { vec![None] } else { vdoms.iter().map(|v| Some(v.as_str())).collect() };
+    for vdom in scopes {
+        for cmd in sessions::cli_commands(filter, vdom) {
+            match s.read_for(&cmd, LIST_LIMIT).await {
+                Ok(text) => {
+                    read += 1;
+                    if text.contains(forty_net::ssh::STOPPED) {
+                        t.notes.push(format!("`{cmd}` was stopped after {} s, so only the first part of it is shown.", LIST_LIMIT.as_secs()));
+                    }
+                    let list = if cmd.contains("session6") { sessions::parse_session6_list(&text, filter) } else { sessions::parse_session_list(&text, filter) };
+                    t.sessions.extend(list.into_iter().map(|x| sessions::Session { vdom: vdom.map(str::to_string), ..x }));
+                }
+                Err(e) => {
+                    t.notes.push(format!("`{cmd}` failed: {e}"));
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) if read == 0 => Err(e),
+        _ => Ok(t),
     }
 }
 

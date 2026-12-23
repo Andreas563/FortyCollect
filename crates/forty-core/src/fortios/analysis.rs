@@ -36,6 +36,42 @@ pub struct Finding {
     pub fix: Option<Vec<String>>,
     /// Extra caution shown next to the fix.
     pub fix_warning: Option<String>,
+    /// Title and detail without the names of anything on the FortiGate.
+    #[serde(skip)]
+    pub general: (String, String),
+}
+
+/// A name in a title or detail, and what to say instead where names are left
+/// out. [`Ctx::add`] splits the two.
+fn named(name: impl std::fmt::Display, instead: &str) -> String {
+    let name: String = name.to_string().chars().filter(|c| !MARKS.contains(c)).collect();
+    format!("{}{name}{}{instead}{}", MARKS[0], MARKS[1], MARKS[2])
+}
+
+/// Control characters, which FortiOS names can't hold.
+const MARKS: [char; 3] = ['\u{1}', '\u{2}', '\u{3}'];
+
+/// The text with names, and without.
+fn split_names(s: &str) -> (String, String) {
+    let (mut full, mut general) = (String::new(), String::new());
+    let mut part = 0;
+    for c in s.chars() {
+        match MARKS.iter().position(|m| *m == c) {
+            Some(i) => part = (i + 1) % 3,
+            None => {
+                if part != 2 {
+                    full.push(c);
+                }
+                if part != 1 {
+                    general.push(c);
+                }
+            }
+        }
+    }
+    // The replacement can be the first word.
+    let mut g = general.chars();
+    let general = g.next().map(|c| c.to_uppercase().chain(g).collect()).unwrap_or_default();
+    (full, general)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,15 +101,18 @@ impl Ctx<'_> {
         fix: Option<Vec<String>>,
         fix_warning: Option<&str>,
     ) {
+        let (title, general_title) = split_names(&title.into());
+        let (detail, general_detail) = split_names(&detail.into());
         self.out.push(Finding {
             id: id.into(),
             severity: sev,
             category: cat.into(),
-            title: title.into(),
-            detail: detail.into(),
+            title,
+            detail,
             evidence,
             fix,
             fix_warning: fix_warning.map(str::to_string),
+            general: (general_title, general_detail),
         });
     }
 }
@@ -83,7 +122,7 @@ fn q(s: &str) -> String {
 }
 
 /// Interfaces that face the internet: role wan, SD-WAN members, or named wan*.
-fn wan_interfaces(s: &Snapshot) -> HashSet<String> {
+pub fn wan_interfaces(s: &Snapshot) -> HashSet<String> {
     let mut w: HashSet<String> = s
         .interfaces
         .iter()
@@ -243,7 +282,7 @@ fn switch_checks(c: &mut Ctx) {
             &format!("switch-loop-{}", w.id),
             Severity::Low,
             "Switching",
-            format!("{} access port(s) on {} have no loop protection", open.len(), w.id),
+            format!("{} access port(s) on {} have no loop protection", open.len(), named(&w.id, "a switch")),
             "A cable plugged in twice, or a small unmanaged switch, can loop the whole VLAN. Loop guard shuts only the port that loops. BPDU guard also stops foreign switches.",
             open.iter().map(|p| p.to_string()).collect(),
             Some(in_vdom(w.vdom.as_deref(), fix)),
@@ -335,7 +374,7 @@ fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
                 &format!("admin-wan-{}", i.name),
                 if mgmt_on_wan.iter().any(|a| matches!(*a, "http" | "telnet")) { Severity::Critical } else { Severity::High },
                 "Admin access",
-                format!("Management allowed on internet-facing interface {}", i.name),
+                format!("Management allowed on {}", named(format!("internet-facing interface {}", i.name), "an internet-facing interface")),
                 "Admin services on a WAN interface are exposed to the whole internet and are a common target for exploits and brute force. Manage through a VPN, a dedicated management interface, or restrict with trusted hosts and a local-in policy.",
                 vec![format!("{} ({}) allowaccess: {}", i.name, i.ip.as_deref().unwrap_or("no IP"), aa.join(" "))],
                 Some(set_allowaccess(&i.name, &keep)),
@@ -347,7 +386,7 @@ fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
                 &format!("admin-cleartext-{}", i.name),
                 Severity::Medium,
                 "Admin access",
-                format!("Unencrypted management ({}) on {}", insecure.join(", "), i.name),
+                format!("Unencrypted management ({}) on {}", insecure.join(", "), named(&i.name, "an interface")),
                 "HTTP and Telnet send admin credentials in clear text. Use HTTPS and SSH only.",
                 vec![format!("{} allowaccess: {}", i.name, aa.join(" "))],
                 Some(set_allowaccess(&i.name, &keep)),
@@ -382,7 +421,7 @@ fn admin_checks(c: &mut Ctx, doc: Option<&ConfigDoc>) {
                 &format!("admin-2fa-{}", a.name),
                 Severity::Medium,
                 "Admin access",
-                format!("Local admin {} has no two-factor authentication", a.name),
+                format!("{} has no two-factor authentication", named(format!("Local admin {}", a.name), "a local admin")),
                 "Enable FortiToken or email/SMS two-factor authentication, or move admins to remote authentication with MFA.",
                 vec![format!("system admin {}", a.name)],
                 None,
@@ -459,6 +498,10 @@ fn set_allowaccess(intf: &str, keep: &[&str]) -> Vec<String> {
 
 // ----- Firewall policies ----------------------------------------------------
 
+fn in_vdom_named(vdom: Option<&str>) -> String {
+    vdom.map(|v| named(format!(" in VDOM {v}"), "")).unwrap_or_default()
+}
+
 fn suffix(vdom: Option<&str>) -> String {
     vdom.map(|v| format!("-{v}")).unwrap_or_default()
 }
@@ -484,7 +527,7 @@ fn policy_checks(c: &mut Ctx) {
             &format!("policy-disabled{}", suffix(vdom)),
             Severity::Info,
             "Cleanup",
-            format!("{} disabled firewall polic{}{}", list.len(), if list.len() == 1 { "y" } else { "ies" }, vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
+            format!("{} disabled firewall polic{}{}", list.len(), if list.len() == 1 { "y" } else { "ies" }, in_vdom_named(vdom)),
             "Disabled policies add clutter and can be re-enabled by mistake. Delete them if they are no longer needed.",
             list.iter().map(|p| format!("#{} {}", p.id, p.name)).collect(),
             Some(in_vdom(vdom, fix)),
@@ -500,7 +543,7 @@ fn policy_checks(c: &mut Ctx) {
                 &format!("policy-anyany-{}{vd}", p.id),
                 if p.users.is_empty() { Severity::High } else { Severity::Medium },
                 "Firewall policy",
-                format!("Policy {label} allows all sources, destinations and services"),
+                format!("{} allows all sources, destinations and services", named(format!("Policy {label}"), "a policy")),
                 "Any/any/ALL accept rules defeat segmentation. Narrow the addresses and services to what is actually needed. Use the session view and policy hit counts to see real traffic.",
                 vec![format!("{} → {} : {} → {} [{}]", p.srcintf.join(","), p.dstintf.join(","), p.srcaddr.join(","), p.dstaddr.join(","), p.service.join(","))],
                 None,
@@ -512,7 +555,7 @@ fn policy_checks(c: &mut Ctx) {
                 &format!("policy-nolog-{}{vd}", p.id),
                 Severity::Medium,
                 "Logging",
-                format!("Policy {label} does not log traffic"),
+                format!("{} does not log traffic", named(format!("Policy {label}"), "a policy")),
                 "Without traffic logs you can't troubleshoot or investigate incidents on this rule.",
                 vec!["logtraffic disable".to_string()],
                 Some(in_vdom(
@@ -527,7 +570,7 @@ fn policy_checks(c: &mut Ctx) {
                 &format!("policy-noutm-{}{vd}", p.id),
                 Severity::Low,
                 "Firewall policy",
-                format!("Internet policy {label} has no security profiles"),
+                format!("{} has no security profiles", named(format!("Internet policy {label}"), "a policy to the internet")),
                 "Outbound internet access without AV, web filter, DNS filter or IPS leaves users unprotected.",
                 vec![format!("{} → {}", p.srcintf.join(","), p.dstintf.join(","))],
                 None,
@@ -562,10 +605,13 @@ fn policy_checks(c: &mut Ctx) {
                     &format!("policy-shadow-{}{}", later.id, suffix(later.vdom.as_deref())),
                     Severity::Medium,
                     "Firewall policy",
-                    format!("Policy #{} is shadowed by #{}", later.id, earlier.id),
+                    named(format!("Policy #{} is shadowed by #{}", later.id, earlier.id), "a policy is shadowed by an earlier one"),
                     format!(
-                        "Policy #{} ({}) sits above #{} ({}) and matches all of its traffic, so #{} never matches. Move it up, merge the two, or delete it.",
-                        earlier.id, earlier.name, later.id, later.name, later.id
+                        "{} Move it up, merge the two, or delete it.",
+                        named(
+                            format!("Policy #{} ({}) sits above #{} ({}) and matches all of its traffic, so #{} never matches.", earlier.id, earlier.name, later.id, later.name, later.id),
+                            "The earlier policy matches all of its traffic, so the later one never matches.",
+                        )
                     ),
                     vec![
                         format!("#{} {} {} → {}", earlier.id, earlier.action, earlier.srcaddr.join(","), earlier.dstaddr.join(",")),
@@ -678,7 +724,7 @@ fn unused_objects(c: &mut Ctx, doc: &ConfigDoc) {
                 &format!("unused-{}-{}", path.replace(' ', "-"), loc.vdom.unwrap_or("global")),
                 Severity::Info,
                 "Cleanup",
-                format!("{} unused {}{}", unused.len(), label, loc.vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
+                format!("{} unused {}{}", unused.len(), label, in_vdom_named(loc.vdom)),
                 "These objects are not referenced anywhere in the configuration. Removing them makes the config easier to read and audit.",
                 unused.iter().map(|s| s.to_string()).collect(),
                 Some(fix),
@@ -717,7 +763,7 @@ fn system_checks(c: &mut Ctx, doc: &ConfigDoc) {
                 &format!("sslvpn-active{}", suffix(l.vdom)),
                 Severity::Medium,
                 "VPN",
-                format!("SSL VPN is in use{}", l.vdom.map(|v| format!(" in VDOM {v}")).unwrap_or_default()),
+                format!("SSL VPN is in use{}", in_vdom_named(l.vdom)),
                 "SSL VPN has been a frequent target, and tunnel mode is gone from FortiOS 7.6.3. Plan to move users to IPsec with IKEv2, and limit who can reach the portal until then.",
                 vec![format!("listens on {} port {}", intf.join(", "), l.section.get_or("port", "443"))],
                 None,
@@ -769,7 +815,8 @@ fn system_checks(c: &mut Ctx, doc: &ConfigDoc) {
                 &format!("snmp-open-{}", r.key),
                 Severity::Medium,
                 "System",
-                format!("SNMP community {} accepts any host", r.get_or("name", r.key)),
+                // The name is the password in SNMP v1/v2c, so only the number.
+                format!("{} accepts any host", named(format!("SNMP community {}", r.key), "an SNMP community")),
                 "SNMP v1/v2c communities are clear text. Restrict them to your monitoring servers or move to SNMPv3.",
                 vec![],
                 None,
@@ -856,7 +903,7 @@ fn wireless_checks(c: &mut Ctx) {
                 &format!("ssid-open-{}", v.name),
                 Severity::High,
                 "Wireless",
-                format!("SSID {} is open", v.ssid),
+                format!("{} is open", named(format!("SSID {}", v.ssid), "a Wi-Fi network")),
                 "Open SSIDs have no encryption. Use OWE (Enhanced Open) for guest networks or WPA2/WPA3.",
                 vec![],
                 None,
@@ -866,7 +913,7 @@ fn wireless_checks(c: &mut Ctx) {
                 &format!("ssid-wpa2-{}", v.name),
                 Severity::Low,
                 "Wireless",
-                format!("SSID {} uses WPA2-Personal", v.ssid),
+                format!("{} uses WPA2-Personal", named(format!("SSID {}", v.ssid), "a Wi-Fi network")),
                 "Consider WPA3-SAE (or the WPA2/WPA3 transition mode) to protect the passphrase against offline cracking.",
                 vec![format!("security {}", v.security)],
                 None,
@@ -879,7 +926,7 @@ fn wireless_checks(c: &mut Ctx) {
                 &format!("ssid-pmf-{}", v.name),
                 Severity::Medium,
                 "Wireless",
-                format!("SSID {} uses WPA3 without PMF", v.ssid),
+                format!("{} uses WPA3 without PMF", named(format!("SSID {}", v.ssid), "a Wi-Fi network")),
                 "WPA3 requires protected management frames.",
                 vec![],
                 None,
@@ -902,7 +949,7 @@ fn wireless_checks(c: &mut Ctx) {
                     &format!("radio-24-width-{}-{}", p.name, r.id),
                     Severity::Medium,
                     "Wireless",
-                    format!("2.4 GHz radio in profile {} uses {}", p.name, r.width.as_deref().unwrap_or("")),
+                    format!("2.4 GHz radio in {} uses {}", named(format!("profile {}", p.name), "an AP profile"), r.width.as_deref().unwrap_or("")),
                     "2.4 GHz has only three non-overlapping 20 MHz channels. Wider channels cause co-channel interference.",
                     vec![format!("{} APs use this profile", used)],
                     None,
@@ -914,7 +961,7 @@ fn wireless_checks(c: &mut Ctx) {
                     &format!("radio-darrp-{}-{}", p.name, r.id),
                     Severity::Low,
                     "Wireless",
-                    format!("Radio {} in profile {} has neither DARRP nor fixed channels", r.id, p.name),
+                    format!("Radio {} in {} has neither DARRP nor fixed channels", r.id, named(format!("profile {}", p.name), "an AP profile")),
                     "Enable DARRP so the controller can pick channels automatically.",
                     vec![format!("{} APs use this profile", used)],
                     None,
@@ -926,7 +973,7 @@ fn wireless_checks(c: &mut Ctx) {
                     &format!("radio-5-width-{}-{}", p.name, r.id),
                     Severity::Low,
                     "Wireless",
-                    format!("5 GHz radio in profile {} uses 160 MHz with {} APs", p.name, used),
+                    format!("5 GHz radio in {} uses 160 MHz with {} APs", named(format!("profile {}", p.name), "an AP profile"), used),
                     "In dense deployments 160 MHz channels overlap. 40 MHz (or 80 MHz) usually gives better total capacity.",
                     vec![],
                     None,
@@ -967,7 +1014,7 @@ fn vpn_checks(c: &mut Ctx) {
                 &format!("vpn-weak-{}", v.name),
                 Severity::Medium,
                 "VPN",
-                format!("IPsec tunnel {} allows weak proposals", v.name),
+                format!("{} allows weak proposals", named(format!("IPsec tunnel {}", v.name), "an IPsec tunnel")),
                 "DES/3DES, MD5 and SHA-1 are deprecated. Use AES-GCM or AES with SHA-256 or better, on both ends.",
                 weak.iter().map(|w| w.to_string()).collect(),
                 None,
@@ -980,7 +1027,7 @@ fn vpn_checks(c: &mut Ctx) {
                 &format!("vpn-dh-{}", v.name),
                 Severity::Medium,
                 "VPN",
-                format!("IPsec tunnel {} allows weak DH groups ({})", v.name, weak_dh.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                format!("{} allows weak DH groups ({})", named(format!("IPsec tunnel {}", v.name), "an IPsec tunnel"), weak_dh.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
                 "Use DH group 14 or higher (19, 20, 21 recommended).",
                 vec![],
                 None,
@@ -992,7 +1039,7 @@ fn vpn_checks(c: &mut Ctx) {
                 &format!("vpn-ikev1-{}", v.name),
                 if fos.is_some_and(|x| x.at_least(8, 0)) { Severity::Medium } else { Severity::Low },
                 "VPN",
-                format!("IPsec tunnel {} uses IKEv1", v.name),
+                format!("{} uses IKEv1", named(format!("IPsec tunnel {}", v.name), "an IPsec tunnel")),
                 "IKEv2 is more robust and secure. Migrate when the remote side supports it.",
                 vec![],
                 None,
@@ -1033,12 +1080,12 @@ fn live_checks(c: &mut Ctx) {
     for w in &s.switches {
         if let (Some(b), Some(u)) = (w.poe_budget_w, w.poe_used_w) {
             if b > 0.0 && u / b > 0.9 {
-                c.add(&format!("live-poe-{}", w.id), Severity::Medium, "Switching", format!("{} uses {:.0}% of its PoE budget", w.id, u / b * 100.0), "New PoE devices may not power up.", vec![], None, None);
+                c.add(&format!("live-poe-{}", w.id), Severity::Medium, "Switching", format!("{} uses {:.0}% of its PoE budget", named(&w.id, "a switch"), u / b * 100.0), "New PoE devices may not power up.", vec![], None, None);
             }
         }
         let err: Vec<String> = w.ports.iter().filter(|p| p.errors.unwrap_or(0) > 1000).map(|p| format!("{} {} errors", p.name, p.errors.unwrap_or(0))).collect();
         if !err.is_empty() {
-            c.add(&format!("live-port-errors-{}", w.id), Severity::Medium, "Switching", format!("Ports with errors on {}", w.id), "CRC/frame errors usually mean bad cabling, optics or duplex mismatch.", err, None, None);
+            c.add(&format!("live-port-errors-{}", w.id), Severity::Medium, "Switching", format!("Ports with errors on {}", named(&w.id, "a switch")), "CRC/frame errors usually mean bad cabling, optics or duplex mismatch.", err, None, None);
         }
     }
     let off_ap: Vec<String> = s.aps.iter().filter(|a| a.admin_enabled && a.online == Some(false)).map(|a| a.name.clone()).collect();
@@ -1052,9 +1099,9 @@ fn live_checks(c: &mut Ctx) {
                     &format!("live-ap-util-{}-{}", a.serial, r.id),
                     Severity::Medium,
                     "Wireless",
-                    format!("{} radio {} channel utilisation {:.0}%", a.name, r.id, r.channel_util_pct.unwrap_or(0.0)),
+                    format!("{} radio {} channel utilisation {:.0}%", named(&a.name, "an access point:"), r.id, r.channel_util_pct.unwrap_or(0.0)),
                     "A busy channel means slow Wi-Fi. Check for neighbouring APs on the same channel, narrow the channel width, or add capacity.",
-                    vec![format!("channel {:?}, {} clients", r.oper_channel, r.clients.unwrap_or(0))],
+                    vec![format!("channel {}, {} clients", r.oper_channel.map_or("unknown".into(), |c| c.to_string()), r.clients.unwrap_or(0))],
                     None,
                     None,
                 );
@@ -1064,7 +1111,7 @@ fn live_checks(c: &mut Ctx) {
                     &format!("live-ap-noise-{}-{}", a.serial, r.id),
                     Severity::Low,
                     "Wireless",
-                    format!("{} radio {} noise floor {:.0} dBm", a.name, r.id, r.noise_dbm.unwrap_or(0.0)),
+                    format!("{} radio {} noise floor {:.0} dBm", named(&a.name, "an access point:"), r.id, r.noise_dbm.unwrap_or(0.0)),
                     "A noise floor above -80 dBm suggests non-Wi-Fi interference.",
                     vec![],
                     None,
@@ -1076,7 +1123,7 @@ fn live_checks(c: &mut Ctx) {
                     &format!("live-ap-clients-{}-{}", a.serial, r.id),
                     Severity::Low,
                     "Wireless",
-                    format!("{} radio {} has {} clients", a.name, r.id, r.clients.unwrap_or(0)),
+                    format!("{} radio {} has {} clients", named(&a.name, "an access point:"), r.id, r.clients.unwrap_or(0)),
                     "Many clients on one radio reduces airtime per client. Consider band steering or another AP.",
                     vec![],
                     None,
@@ -1088,7 +1135,7 @@ fn live_checks(c: &mut Ctx) {
     for i in &s.interfaces {
         let e = i.rx_errors.unwrap_or(0) + i.tx_errors.unwrap_or(0);
         if e > 1000 {
-            c.add(&format!("live-intf-errors-{}", i.name), Severity::Medium, "Interfaces", format!("{} has {} errors", i.name, e), "Check cabling, optics and speed/duplex settings.", vec![], None, None);
+            c.add(&format!("live-intf-errors-{}", i.name), Severity::Medium, "Interfaces", format!("{} has {} errors", named(&i.name, "an interface"), e), "Check cabling, optics and speed/duplex settings.", vec![], None, None);
         }
     }
 }

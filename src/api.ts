@@ -440,6 +440,7 @@ export type CollectOutcome =
   | { status: "failed"; message: string };
 
 export interface Session {
+  vdom: string | null;
   proto: string;
   src: string;
   sport: number;
@@ -468,6 +469,10 @@ export interface SessionFilter {
   policyid?: number | null;
   protocol?: string | null;
   count?: number | null;
+  /** One VDOM; all of them when empty. */
+  vdom?: string | null;
+  /** Both when empty. */
+  family?: "ipv4" | "ipv6" | null;
 }
 
 export interface SessionSuggestion {
@@ -484,6 +489,7 @@ export interface SessionReport {
   top_sources: [string, number, number][];
   top_destinations: [string, number, number][];
   top_ports: [string, number][];
+  notes: string[];
 }
 
 export type SessionsOutcome = { status: "ok"; report: SessionReport } | TrustIssue | { status: "failed"; message: string };
@@ -607,6 +613,14 @@ export interface QuickInput {
   vdom: string | null;
 }
 
+export type ReportPart = "findings" | "affected" | "firmware" | "interfaces" | "policies" | "switches" | "wifi" | "vpn";
+
+export interface ReportOptions {
+  customer: string;
+  note: string;
+  parts: ReportPart[];
+}
+
 export const net = {
   quickConnect: (input: QuickInput) => call<string>("quick_connect", { input }),
   pathCheck: (deviceId: string, query: PathQuery) => call<Fetched<PathReport>>("path_check", { deviceId, query }),
@@ -615,6 +629,7 @@ export const net = {
   snapshotGet: (id: string) => call<SnapshotView>("snapshot_get", { id }),
   snapshotRemove: (id: string) => call<void>("snapshot_remove", { id }),
   configImport,
+  customerReport: (id: string, options: ReportOptions) => call<{ html: string; file_name: string }>("customer_report", { id, options }),
   deviceCollect: (deviceId: string, note?: string) => call<CollectOutcome>("device_collect", { deviceId, note: note ?? null }),
   deviceDiagnose: (deviceId: string) => call<string>("device_diagnose", { deviceId }),
   revisionsList: (deviceId: string) => call<RevisionMeta[]>("revisions_list", { deviceId }),

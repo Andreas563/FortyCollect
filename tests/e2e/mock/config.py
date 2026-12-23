@@ -25,6 +25,11 @@ config system accprofile
         set sysgrp read-write
     next
 end
+config system snmp community
+    edit 1
+        set name "LEAK-COMMUNITY"
+    next
+end
 config system admin
     edit "admin"
         set accprofile "super_admin"

@@ -1,7 +1,7 @@
 name: Build installers
 
-# Builds the Windows installer and portable zips. On main it also signs them
-# and publishes the release that installed copies update to.
+# Builds the Windows installer and portable zips. On main it also
+# publishes the release that installed copies update to.
 on:
   workflow_dispatch:
 
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 # Actions are pinned to commits: a moved tag cannot change what goes into a
-# signed release.
+# release.
 jobs:
   build:
     name: Windows x64
@@ -29,7 +29,7 @@ jobs:
           git fetch -q --depth=1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
           git remote set-url origin "https://github.com/${{ github.repository }}.git"
-      - name: Check the version, the notes and the update key
+      - name: Check the version and the notes
         id: check
         shell: bash
         env:
@@ -40,7 +40,6 @@ jobs:
           [ "$(jq -r .version package.json | tr -d '\r')" = "$v" ]
           grep -qxF "## $v" CHANGELOG.md
           if [ "$GITHUB_REF" = refs/heads/main ]; then
-            grep -qE '^[A-Za-z0-9+/]{43}=\s*$' src-tauri/update-key.pub || { echo "::error::src-tauri/update-key.pub has no key"; exit 1; }
             if gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "::error::$v is already published"; exit 1; fi
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -64,15 +63,12 @@ jobs:
           path: out/*.zip
           if-no-files-found: error
 
-  # The only job that sees the signing key and may write to the repository.
-  # It builds nothing. The "release" environment holds the key, accepts only
-  # main, and waits for approval if that is switched on.
+  # The only job that may write to the repository. It builds nothing.
   publish:
-    name: Sign and publish
+    name: Publish
     needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    environment: release
     permissions:
       contents: write
     env:
@@ -88,13 +84,10 @@ jobs:
         with:
           name: FortyCollect-${{ env.VERSION }}-Windows
           path: out
-      - name: Sign
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: tools/sign-update.sh out "$VERSION"
+      - run: tools/update-manifest.sh out "$VERSION"
       # Uploads to a draft first, so nobody sees half a release. A published
       # version is never replaced.
       - name: Publish
         run: |
           awk -v v="$VERSION" '/^## /{on=($2==v);next} on' CHANGELOG.md > notes.md
-          gh release create "v$VERSION" out/*.zip out/update.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "FortyCollect $VERSION" --notes-file notes.md
+          gh release create "v$VERSION" out/*.zip out/update.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "FortyCollect $VERSION" --notes-file notes.md

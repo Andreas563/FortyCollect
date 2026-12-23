@@ -14,7 +14,8 @@ click "More info", then "Run anyway".
 
 Updates
   FortyCollect tells you when a new version is ready. Click "Update now".
-  Only updates signed with FortyCollect's key are installed.
+  Downloads come only from FortyCollect's GitHub releases
+  and are checked before they are installed.
 
 Where your data lives
   Encrypted vault and audit log: %APPDATA%\dk.fortycollect.app\

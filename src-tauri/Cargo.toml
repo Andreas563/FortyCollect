@@ -10,7 +10,7 @@ name = "fortycollect_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# Only for tests/update: takes the update address and key from the environment.
+# Only for tests/update: takes the update address from the environment.
 # Never enable it in a build that people use.
 update-test = []
 

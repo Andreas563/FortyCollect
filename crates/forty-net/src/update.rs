@@ -1,35 +1,30 @@
-//! Signed updates of the desktop app.
+//! Updates of the desktop app from FortyCollect's GitHub releases.
 //!
-//! Every release carries `update.txt`: an Ed25519 signature on the first line,
-//! then the manifest it covers. The manifest names the version, what changed,
-//! and the size and SHA-256 of each download. Nothing is parsed before the
-//! signature is verified with a key built into the app, and nothing is
-//! unpacked before its size and SHA-256 match.
+//! Every release carries `update.json` with the version, what changed, and the
+//! size and SHA-256 of each download. It is only read from this repository,
+//! over HTTPS, and only a newer version is accepted. Nothing is unpacked
+//! before its size and SHA-256 match.
 //!
-//! Because the version is inside the signed text, an old signed release cannot
-//! be offered as a new one. HTTPS (with the certificates Windows trusts) only
-//! hides the traffic; the signature is what the update relies on.
+//! Releases are not signed. The checks catch a damaged or swapped download,
+//! but not a release published by someone who controls the GitHub repository.
 
 use std::io::Read;
 use std::time::Duration;
 
-use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const RELEASES: &str = "https://github.com/Andreas563/FortyCollect/releases";
-pub const MANIFEST: &str = "update.txt";
+pub const MANIFEST: &str = "update.json";
 const PRODUCT: &str = "FortyCollect";
 const MAX_MANIFEST: u64 = 64 << 10;
 const MAX_DOWNLOAD: u64 = 100 << 20;
 const MAX_UNPACKED: u64 = 300 << 20;
 
-/// Where updates come from and who may sign them.
+/// Where updates come from.
 #[derive(Clone)]
 pub struct Source {
     base: String,
-    keys: Vec<Vec<u8>>,
     /// Only for tests: plain HTTP to this machine.
     local: bool,
 }
@@ -61,21 +56,8 @@ pub fn newer(a: &str, b: &str) -> bool {
     matches!((version(a), version(b)), (Some(a), Some(b)) if a > b)
 }
 
-/// Keys from `update-key.pub`: base64, one per line, `#` starts a comment.
-fn parse_keys(text: &str) -> Vec<Vec<u8>> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| B64.decode(l).ok()).filter(|k| k.len() == 32).collect()
-}
-
-/// Verify the signature, then read the manifest.
-fn open_manifest(file: &[u8], keys: &[Vec<u8>]) -> Result<Manifest, String> {
-    let bad = || "The update is not signed with FortyCollect's key, so it was refused.".to_string();
-    let nl = file.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
-    let (sig, body) = (file[..nl].trim_ascii(), &file[nl + 1..]);
-    let sig = B64.decode(sig).map_err(|_| bad())?;
-    if !keys.iter().any(|k| UnparsedPublicKey::new(&ED25519, k).verify(body, &sig).is_ok()) {
-        return Err(bad());
-    }
-    let m: Manifest = serde_json::from_slice(body).map_err(|_| "The update information could not be read.".to_string())?;
+fn open_manifest(file: &[u8]) -> Result<Manifest, String> {
+    let m: Manifest = serde_json::from_slice(file).map_err(|_| "The update information could not be read.".to_string())?;
     let name_ok = |p: &Package| p.name.ends_with(".zip") && p.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if m.product != PRODUCT || version(&m.version).is_none() || !name_ok(&m.installer) || !name_ok(&m.portable) {
         return Err("The update information is not valid for this app.".into());
@@ -89,18 +71,13 @@ fn host_ok(url: &reqwest::Url) -> bool {
 }
 
 impl Source {
-    pub fn github(keys: &str) -> Self {
-        Self { base: RELEASES.into(), keys: parse_keys(keys), local: false }
+    pub fn github() -> Self {
+        Self { base: RELEASES.into(), local: false }
     }
 
     /// Test source: a server on this machine.
-    pub fn local(port: u16, keys: &str) -> Self {
-        Self { base: format!("http://127.0.0.1:{port}"), keys: parse_keys(keys), local: true }
-    }
-
-    /// Without a key nothing can be verified, so nothing is ever installed.
-    pub fn enabled(&self) -> bool {
-        !self.keys.is_empty()
+    pub fn local(port: u16) -> Self {
+        Self { base: format!("http://127.0.0.1:{port}"), local: true }
     }
 
     fn client(&self) -> Result<reqwest::Client, String> {
@@ -142,10 +119,7 @@ impl Source {
 
     /// The newest release if it is newer than `current`. Older ones are never offered.
     pub async fn check(&self, current: &str) -> Result<Option<Manifest>, String> {
-        if !self.enabled() {
-            return Err("This build has no update key, so it cannot update itself.".into());
-        }
-        let m = open_manifest(&self.get(&format!("latest/download/{MANIFEST}"), MAX_MANIFEST, |_| ()).await?, &self.keys)?;
+        let m = open_manifest(&self.get(&format!("latest/download/{MANIFEST}"), MAX_MANIFEST, |_| ()).await?)?;
         Ok(newer(&m.version, current).then_some(m))
     }
 
@@ -153,7 +127,7 @@ impl Source {
     pub async fn download(&self, m: &Manifest, p: &Package, progress: impl FnMut(u64)) -> Result<Vec<u8>, String> {
         let data = self.get(&format!("download/v{}/{}", m.version, p.name), p.size.min(MAX_DOWNLOAD), progress).await?;
         if data.len() as u64 != p.size || !hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(&p.sha256) {
-            return Err("The download does not match the signed update, so it was refused.".into());
+            return Err("The download does not match the published SHA-256, so it was refused.".into());
         }
         Ok(data)
     }
@@ -175,15 +149,8 @@ pub fn unpack(zip: &[u8], suffix: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    fn key(seed: u8) -> (Ed25519KeyPair, String) {
-        let k = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
-        let p = B64.encode(k.public_key().as_ref());
-        (k, p)
-    }
 
     fn zip_with(names: &[&str]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -197,10 +164,6 @@ mod tests {
     fn body(v: &str, zip: &[u8]) -> String {
         let p = |name: &str| Package { name: name.into(), size: zip.len() as u64, sha256: hex::encode(Sha256::digest(zip)) };
         serde_json::to_string(&Manifest { product: PRODUCT.into(), version: v.into(), notes: "New".into(), installer: p("i.zip"), portable: p("p.zip") }).unwrap()
-    }
-
-    fn signed(k: &Ed25519KeyPair, body: &str) -> Vec<u8> {
-        format!("{}\n{body}", B64.encode(k.sign(body.as_bytes()).as_ref())).into_bytes()
     }
 
     /// Serves fixed answers by path until the test ends.
@@ -233,24 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_valid_signature_is_read() {
-        let (k, p) = key(1);
-        let (other, p2) = key(2);
-        let keys = parse_keys(&format!("# comment\n{p}\n"));
+    fn manifest_must_be_for_this_app() {
         let b = body("0.6.0", b"x");
-        let good = signed(&k, &b);
-        assert_eq!(open_manifest(&good, &keys).unwrap().version, "0.6.0");
-        assert!(open_manifest(&good, &[]).is_err());
-        assert!(open_manifest(&signed(&other, &b), &keys).is_err());
-        assert!(open_manifest(&signed(&other, &b), &parse_keys(&format!("{p}\n{p2}"))).is_ok());
-        assert!(open_manifest(b.as_bytes(), &keys).is_err());
-        assert!(open_manifest(format!("\n{b}").as_bytes(), &keys).is_err());
-        let mut changed = good.clone();
-        *changed.last_mut().unwrap() ^= 1;
-        assert!(open_manifest(&changed, &keys).is_err());
-        // Signed, but for something else.
-        assert!(open_manifest(&signed(&k, &b.replace(PRODUCT, "Other")), &keys).is_err());
-        assert!(open_manifest(&signed(&k, &b.replace("i.zip", "../i.zip")), &keys).is_err());
+        assert_eq!(open_manifest(b.as_bytes()).unwrap().version, "0.6.0");
+        for (from, to) in [(PRODUCT, "Other"), ("i.zip", "../i.zip"), ("p.zip", "p.exe"), ("0.6.0", "latest")] {
+            assert!(open_manifest(b.replace(from, to).as_bytes()).is_err(), "{to}");
+        }
+        assert!(open_manifest(b"<html>").is_err());
     }
 
     #[test]
@@ -277,17 +229,16 @@ mod tests {
 
     #[tokio::test]
     async fn check_and_download() {
-        let (k, p) = key(1);
         let z = zip_with(&["a-setup.exe"]);
         let mut swapped = z.clone();
         swapped[40] ^= 1;
         let port = serve(vec![
-            ("/latest/download/update.txt", signed(&k, &body("0.6.0", &z))),
+            ("/latest/download/update.json", body("0.6.0", &z).into_bytes()),
             ("/download/v0.6.0/i.zip", z.clone()),
             ("/download/v0.6.0/p.zip", swapped),
         ])
         .await;
-        let s = Source::local(port, &p);
+        let s = Source::local(port);
         // Same version or older: nothing to install.
         assert_eq!(s.check("0.6.0").await.unwrap(), None);
         assert_eq!(s.check("0.7.0").await.unwrap(), None);
@@ -298,7 +249,5 @@ mod tests {
         assert!(s.download(&m, &m.portable, |_| ()).await.unwrap_err().contains("refused"));
         let short = Package { size: m.installer.size - 1, ..m.installer.clone() };
         assert!(s.download(&m, &short, |_| ()).await.unwrap_err().contains("larger"));
-        assert!(Source::local(port, &key(2).1).check("0.5.0").await.unwrap_err().contains("refused"));
-        assert!(Source::local(port, "").check("0.5.0").await.is_err());
     }
 }

@@ -11,22 +11,11 @@ New-Item -ItemType Directory -Force "$site/latest/download", "$site/download/v$N
 Get-ChildItem $Old -Filter *.zip | ForEach-Object { Expand-Archive $_ "$work/old" -Force }
 $vault = "$env:APPDATA/dk.fortycollect.app/vault.fcv"
 
-function New-Key($name) {
-  openssl genpkey -algorithm ed25519 -out "$work/$name.pem"
-  openssl pkey -in "$work/$name.pem" -pubout -outform DER -out "$work/$name.der"
-  $der = [IO.File]::ReadAllBytes("$work/$name.der")
-  $pub = [Convert]::ToBase64String($der[($der.Length - 32)..($der.Length - 1)])
-  Set-Content "$work/$name.pub" $pub
-  $pub
-}
-function Publish($name) {
-  $env:UPDATE_SIGNING_KEY = Get-Content "$work/$name.pem" -Raw
-  $env:UPDATE_KEYS = "$work/$name.pub" -replace '\\', '/'
-  & "C:/Program Files/Git/bin/bash.exe" tools/sign-update.sh ($New -replace '\\', '/') $NewVersion
-  if ($LASTEXITCODE) { throw "signing failed" }
-  Remove-Item Env:UPDATE_SIGNING_KEY
+function Publish {
+  & "C:/Program Files/Git/bin/bash.exe" tools/update-manifest.sh ($New -replace '\\', '/') $NewVersion
+  if ($LASTEXITCODE) { throw "update.json was not made" }
   Copy-Item "$New/*.zip" "$site/download/v$NewVersion/"
-  Copy-Item "$New/update.txt" "$site/latest/download/" -Force
+  Copy-Item "$New/update.json" "$site/latest/download/" -Force
 }
 function Version($exe) { if (Test-Path $exe) { (Get-Item $exe).VersionInfo.ProductVersion } }
 function Stop-App {
@@ -34,7 +23,7 @@ function Stop-App {
   Start-Sleep 2
 }
 function Start-App($exe, [switch]$Update) {
-  if ($Update) { $env:FORTY_UPDATE_PORT = $port; $env:FORTY_UPDATE_KEY = $goodPub } else { Remove-Item Env:FORTY_UPDATE_PORT, Env:FORTY_UPDATE_KEY -ErrorAction SilentlyContinue }
+  if ($Update) { $env:FORTY_UPDATE_PORT = $port } else { Remove-Item Env:FORTY_UPDATE_PORT -ErrorAction SilentlyContinue }
   Start-Process $exe
 }
 # Runs one case; a failure is reported and the other cases still run.
@@ -70,8 +59,6 @@ function Invoke-Case($what, $exe, $after) {
   Stop-App
 }
 
-$goodPub = New-Key good
-$null = New-Key bad
 $server = Start-Process python -ArgumentList "-m", "http.server", $port, "--bind", "127.0.0.1", "--directory", $site -PassThru -WindowStyle Hidden
 try {
   $setup = (Get-ChildItem "$work/old" -Filter *-setup.exe).FullName
@@ -79,14 +66,19 @@ try {
   $user = "$env:LOCALAPPDATA/FortyCollect/fortycollect.exe"
 
   Start-Process $setup -ArgumentList "/S" -Wait
-  Publish bad
+  Publish
+  # One changed byte in the download.
+  $zip = "$site/download/v$NewVersion/FortyCollect_${NewVersion}_Windows_x64_Installer.zip"
+  $bytes = [IO.File]::ReadAllBytes($zip)
+  $bytes[1000] = $bytes[1000] -bxor 1
+  [IO.File]::WriteAllBytes($zip, $bytes)
   Start-App $user -Update
   Start-Sleep 15
-  if ((Version $user) -ne $OldVersion) { throw "an update signed with another key was installed" }
-  Write-Host "ok  an update signed with another key is refused"
+  if ((Version $user) -ne $OldVersion) { throw "a changed download was installed" }
+  Write-Host "ok  a changed download is refused"
   Stop-App
 
-  Publish good
+  Publish
   Test-Update "Setup" $user $user
   Start-Process "$env:LOCALAPPDATA/FortyCollect/uninstall.exe" -ArgumentList "/S" -Wait
   Start-Sleep 5

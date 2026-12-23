@@ -91,8 +91,8 @@ Without installing anything: `docker/dev.sh cargo test -p forty-core` runs a com
 
 The Windows app looks for a new version at start and every 6 hours (can be turned off under **Security**). When there is one, a bar shows what changed and an **Update now** button: it downloads, verifies, installs and starts again.
 
-* **Signed.** Every release has an `update.txt` with the version and the size and SHA-256 of each download, signed with Ed25519. The app only accepts a signature by a key in `src-tauri/update-key.pub`, which is built in. A build without a key never updates itself.
-* **No downgrades.** The version is part of the signed text, so an old release cannot be offered as a new one.
+* **Checked.** Updates come only from this repository's GitHub releases, over HTTPS. Each release has an `update.json` with the version and the size and SHA-256 of each download, and nothing is unpacked or run before they match. An older version is never installed.
+* **Not signed.** These checks catch a damaged or swapped download. They do not protect against someone who gains control of this repository or a maintainer's GitHub account, because that person could publish a release of their own. Use two-factor authentication or a passkey on the account.
 * **Your data is not touched.** The vault, audit log and key are outside the program folder. A change that is being sent to a FortiGate is finished before the app closes.
 * **Setup** installs without administrator rights, the **MSI** asks Windows for them, and the **portable** file is replaced in its folder.
 * **Docker** does not update itself, because that needs control over Docker on the host. Run `git pull --ff-only && docker compose up -d --build`.
@@ -100,9 +100,9 @@ The Windows app looks for a new version at start and every 6 hours (can be turne
 ## Publish a version
 
 1. Set the version in `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json` and `docker-compose.yml`, and add a section to `CHANGELOG.md`.
-2. Merge to `main` and run the **Build installers** workflow. It builds, signs and publishes the release. A published version is never replaced.
+2. Merge to `main` and run the **Build installers** workflow. It builds and publishes the release. A published version is never replaced.
 
-The private key is the secret `UPDATE_SIGNING_KEY` in the GitHub environment `release`, which should only accept the `main` branch and require approval. `tools/update-key.html` makes a key pair. To change keys, publish a version that lists both public keys before signing with the new one. `tests/update/run.ps1` runs real updates on Windows.
+`tests/update/run.ps1` runs real updates on Windows.
 
 The installers are not code-signed yet, so Windows SmartScreen will warn on first launch.
 

@@ -1,2 +1,0 @@
-# Public keys that updates must be signed with (Ed25519, base64, one per line).
-# Make one with tools/update-key.html. A build without a key never updates itself.

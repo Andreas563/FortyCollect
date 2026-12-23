@@ -49,12 +49,11 @@ pub struct Available {
 }
 
 fn source() -> Source {
-    let keys = include_str!("../update-key.pub");
     #[cfg(feature = "update-test")]
-    if let (Ok(port), Ok(key)) = (std::env::var("FORTY_UPDATE_PORT"), std::env::var("FORTY_UPDATE_KEY")) {
-        return Source::local(port.parse().expect("port"), &key);
+    if let Ok(port) = std::env::var("FORTY_UPDATE_PORT") {
+        return Source::local(port.parse().expect("port"));
     }
-    Source::github(keys)
+    Source::github()
 }
 
 fn kind(exe: &Path) -> Kind {
@@ -117,7 +116,7 @@ impl Updater {
     }
 
     fn enabled(&self) -> bool {
-        self.source.enabled() && self.kind != Kind::Other
+        self.kind != Kind::Other
     }
 
     /// Write the verified package and start it.

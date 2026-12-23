@@ -99,7 +99,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 }
 
 function progressText(percent: number) {
-  return percent < 100 ? `Downloading… ${percent}%` : "Verified. FortyCollect closes and opens again by itself.";
+  return percent < 100 ? `Downloading… ${percent}%` : "Checked. FortyCollect closes and opens again by itself.";
 }
 
 /** Shown under the top bar when a newer version exists. */
@@ -192,12 +192,12 @@ export function UpdateCard({ version }: { version: string }) {
             </label>
           </div>
           <p className="muted small">
-            Checks github.com at start and every 6 hours. Nothing about you, your customers or your FortiGates is sent. Only updates signed
-            with FortyCollect's key are installed, and never an older version. Your vault is not touched.
+            Checks github.com at start and every 6 hours. Nothing about you, your customers or your FortiGates is sent. A download is
+            only installed if its SHA-256 matches FortyCollect's GitHub release, and never an older version. Your vault is not touched.
           </p>
         </>
       ) : (
-        <p className="muted small">This build cannot update itself. Install new versions by hand.</p>
+        <p className="muted small">Install new versions by hand.</p>
       )}
       {msg && <div className={`callout ${msg.ok ? (u.found ? "callout-warn" : "callout-ok") : "callout-error"}`}>{msg.ok && !u.found ? "You have the newest version." : msg.text}</div>}
     </div>

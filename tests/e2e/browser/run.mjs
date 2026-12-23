@@ -154,6 +154,10 @@ try {
   ok(/^FortiGate-report-fw-office-[-0-9]+\.html$/.test(file.suggestedFilename()), "report: saved with a clear name", file.suggestedFilename());
   ok(saved === (await page.locator("iframe").getAttribute("srcdoc")), "report: the file is exactly the preview");
   ok(!saved.includes(PW) && !saved.includes((await record("fgt74")).token) && !/ ENC |https?:|<script/.test(saved), "report: no secrets, links or scripts");
+  ok(saved.includes("SNMP community 1 accepts any host") && !saved.includes("LEAK-COMMUNITY"), "report: an SNMP community is only a number");
+  await page.getByLabel(/Names in the recommendations/).uncheck();
+  await preview.getByText("An SNMP community accepts any host").waitFor();
+  ok((await preview.getByText(/Local admin/).count()) === 0 && (await preview.getByText("A local admin has no two-factor authentication").count()) === 1, "report: no names when they are not chosen");
   const alone = await ctx.newPage();
   const loads = [];
   alone.on("request", (r) => loads.push(r.url()));

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::config::{ConfigDoc, Item, Section};
+use crate::redact::is_secret_field;
 
 /// Sections that matter most when reviewing a change; shown first.
 pub const IMPORTANT: &[&str] = &[
@@ -76,12 +77,12 @@ pub struct SectionDiff {
 /// object path -> (section, vdom, key) and its settings
 type Flat = BTreeMap<String, (String, Option<String>, String, BTreeMap<String, String>)>;
 
-fn mask(field: &str, v: &str) -> String {
+fn mask(section: &str, field: &str, v: &str) -> String {
     // FortiOS salts these again for every export, so a new value does not mean
     // a new password.
     if v.starts_with("ENC ") || (v.starts_with("-----BEGIN") && v.contains("PRIVATE KEY")) {
         "(encrypted by FortiOS)".into()
-    } else if field.contains("passw") || field.contains("psksecret") || field.contains("secret") || field == "key" {
+    } else if field.contains("secret") || is_secret_field(section, field) {
         format!("(secret #{})", &crate::crypto::sha256_hex(v.as_bytes())[..8])
     } else {
         v.to_string()
@@ -119,7 +120,7 @@ fn walk(s: &Section, vdom: Option<&str>, section: &str, obj: &str, out: &mut Fla
             Item::Set { key, values } => {
                 let id = format!("{}|{section}|{obj}", vdom.unwrap_or(""));
                 let e = out.entry(id).or_insert_with(|| (section.to_string(), vdom.map(String::from), obj.to_string(), BTreeMap::new()));
-                e.3.insert(key.clone(), mask(key, &values.join(" ")));
+                e.3.insert(key.clone(), mask(section, key, &values.join(" ")));
             }
             Item::Unset { .. } => {}
             Item::Config { path, body } => {
@@ -240,8 +241,10 @@ mod tests {
         // FortiOS salts ENC values anew for every export: that is not a change.
         assert!(d.iter().all(|s| s.section != "system admin"));
         // Other secrets are masked but a change still shows.
-        let m = |v: &str| mask("passwd", v);
+        let m = |v: &str| mask("system x", "passwd", v);
         assert!(m("one").starts_with("(secret #") && m("one") != m("two"));
+        assert!(mask("system snmp community", "name", "public").starts_with("(secret #"));
+        assert_eq!(mask("firewall policy", "name", "public"), "public");
         assert_eq!(summary(&d)[0], "firewall policy: 1 added, 1 removed, 1 changed");
     }
 

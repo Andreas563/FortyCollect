@@ -4,7 +4,7 @@ import { reportSave } from "../transport";
 
 const PARTS: [ReportPart, string][] = [
   ["findings", "Recommendations"],
-  ["affected", "What each recommendation is about (names of policies, admins and so on)"],
+  ["affected", "Names in the recommendations (policies, admins and so on)"],
   ["firmware", "Firmware and known vulnerabilities"],
   ["interfaces", "Interfaces"],
   ["policies", "Firewall policies"],

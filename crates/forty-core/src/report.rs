@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-use crate::fortios::analysis::{Report, Severity};
+use crate::fortios::analysis::{Finding, Report, Severity};
 use crate::fortios::model::Snapshot;
 use crate::guard::is_hidden;
 use crate::redact::redact;
@@ -17,6 +17,7 @@ use crate::redact::redact;
 pub enum Part {
     Findings,
     /// The objects each finding is about, such as policy and admin names.
+    /// Without it no finding names anything.
     Affected,
     Firmware,
     Interfaces,
@@ -145,9 +146,19 @@ pub fn html(s: &Snapshot, r: &Report, o: &Options) -> String {
         if r.findings.is_empty() {
             h.push_str("<p>The checks found nothing to improve.</p>\n");
         }
+        // Without names, findings about several objects read the same.
+        let mut list: Vec<(&Finding, usize)> = Vec::new();
         for f in &r.findings {
+            match list.iter_mut().find(|(x, _)| !has(Part::Affected) && x.general == f.general && x.severity == f.severity) {
+                Some((_, n)) => *n += 1,
+                None => list.push((f, 1)),
+            }
+        }
+        for (f, n) in list {
             let (class, name) = sev(f.severity);
-            h.push_str(&format!("<div class=\"f {class}\"><h3>{}</h3><div class=\"s\">{name} · {}</div><p>{}</p>", t(&f.title), t(&f.category), t(&f.detail)));
+            let (title, detail) = if has(Part::Affected) { (&f.title, &f.detail) } else { (&f.general.0, &f.general.1) };
+            let times = if n > 1 { format!(" ({n} times)") } else { String::new() };
+            h.push_str(&format!("<div class=\"f {class}\"><h3>{}{times}</h3><div class=\"s\">{name} · {}</div><p>{}</p>", t(title), t(&f.category), t(detail)));
             if has(Part::Affected) && !f.evidence.is_empty() {
                 h.push_str("<ul>");
                 for e in f.evidence.iter().take(AFFECTED) {
@@ -250,7 +261,8 @@ mod tests {
              config system interface\n    edit \"wan1\"\n        set ip 192.0.2.1 255.255.255.0\n        set allowaccess ping https http telnet\n        set alias \"</style><script>\"\n        set role wan\n        set description \"SECRET2\"\n    next\nend\n\
              config firewall policy\n    edit 1\n        set name \"{evil}\"\n        set srcintf \"any\"\n        set dstintf \"any\"\n        set action accept\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set schedule \"always\"\n        set comments \"SECRET3\"\n    next\nend\n\
              config vpn ipsec phase1-interface\n    edit \"{evil}\"\n        set interface \"wan1\"\n        set remote-gw 198.51.100.7\n        set psksecret ENC SECRET4\n    next\nend\n\
-             config wireless-controller vap\n    edit \"w\"\n        set ssid \"{evil}\"\n        set passphrase ENC SECRET5\n    next\nend\n"
+             config wireless-controller vap\n    edit \"w\"\n        set ssid \"{evil}\"\n        set passphrase ENC SECRET5\n    next\nend\n\
+             config system snmp community\n    edit 1\n        set name \"SECRET7\"\n    next\nend\n"
         );
         let doc = parse(&cfg).unwrap();
         let mut s = Snapshot::from_config(&doc, "x");
@@ -258,7 +270,8 @@ mod tests {
         let r = analyze(Some(&doc), &s);
         let o = Options { customer: evil.into(), note: format!("Hello\n{evil}\nset password SECRET6"), parts: ALL.to_vec() };
         let h = html(&s, &r, &o);
-        assert!(!h.contains("SECRET"), "{h}");
+        assert!(h.contains("SNMP community 1 accepts any host"));
+        assert!(!h.contains("SECRET") && !serde_json::to_string(&r).unwrap().contains("SECRET"), "{h}");
         assert!(!h.contains("<img") && !h.contains("<script") && h.matches("</style>").count() == 1, "{h}");
         assert!(h.matches("&lt;img src=x").count() >= 6, "{h}");
         for link in ["http://", "https://", "src=\"", "href=", "url("] {
@@ -269,6 +282,53 @@ mod tests {
             assert_eq!(h.matches(&format!("<{tag}>")).count() + h.matches(&format!("<{tag} ")).count(), h.matches(&format!("</{tag}>")).count(), "{tag}");
         }
         assert_eq!(file_name(&s), "FortiGate-report-imgsrcxonerroralert1.html");
+    }
+
+    /// Every finding that can name something, without its names.
+    #[test]
+    fn no_names_when_they_are_left_out() {
+        use crate::fortios::model::*;
+        let cfg = "#config-version=FGT60F-7.6.4-FW-build1-250101:opmode=0:vdom=1:user=admin\n\
+            config vdom\nedit NAMEVD\nnext\nend\nconfig global\nconfig system global\n    set hostname \"fw\"\n    set vdom-mode multi-vdom\nend\n\
+            config system admin\n    edit \"NAMEADM\"\n        set accprofile \"super_admin\"\n    next\nend\n\
+            config system interface\n    edit \"NAMEWAN\"\n        set vdom \"NAMEVD\"\n        set role wan\n        set allowaccess https\n    next\n    edit \"NAMELAN\"\n        set vdom \"NAMEVD\"\n        set allowaccess telnet\n    next\nend\n\
+            config system snmp community\n    edit 1\n        set name \"NAMECOM\"\n    next\nend\nend\n\
+            config vdom\nedit NAMEVD\nconfig firewall address\n    edit \"NAMEADDR\"\n    next\nend\n\
+            config vpn ssl settings\n    set source-interface \"NAMEWAN\"\nend\n\
+            config vpn ipsec phase1-interface\n    edit \"NAMEVPN\"\n        set interface \"NAMEWAN\"\n        set proposal 3des-md5\n        set dhgrp 2\n    next\nend\n\
+            config firewall policy\n    edit 1\n        set name \"NAMEP1\"\n        set srcintf \"NAMELAN\"\n        set dstintf \"NAMEWAN\"\n        set action accept\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set schedule \"always\"\n        set logtraffic disable\n    next\n    edit 2\n        set name \"NAMEP2\"\n        set srcintf \"NAMELAN\"\n        set dstintf \"NAMEWAN\"\n        set action accept\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set schedule \"always\"\n    next\n    edit 3\n        set name \"NAMEP3\"\n        set status disable\n    next\nend\nnext\nend\n";
+        let doc = parse(cfg).unwrap();
+        let mut s = Snapshot::from_config(&doc, "x");
+        let n = |x: &str| format!("NAME{x}");
+        for i in &mut s.interfaces {
+            i.rx_errors = Some(5000);
+        }
+        for (name, security, pmf) in [("S1", "open", ""), ("S2", "wpa2-only-personal", ""), ("S3", "wpa3-sae", "disable")] {
+            s.ssids.push(Ssid { name: n(name), ssid: n(name), security: security.into(), pmf: pmf.into(), ..Default::default() });
+        }
+        let radio = |id, band: &str, width: &str| Radio { id, band: band.into(), mode: "ap".into(), width: Some(width.into()), ..Default::default() };
+        s.ap_profiles.push(ApProfile { name: n("PROF"), platform: None, radios: vec![radio(1, "802.11ax-2G", "40MHz"), radio(2, "802.11ax-5G", "160MHz")] });
+        for i in 0..11 {
+            let r = Radio { channel_util_pct: Some(90.0), noise_dbm: Some(-70.0), clients: Some(60), ..radio(1, "", "") };
+            s.aps.push(AccessPoint { name: n(&format!("AP{i}")), profile: Some(n("PROF")), admin_enabled: true, online: Some(false), radios: vec![r], ..Default::default() });
+        }
+        let port = SwitchPort { name: n("PORT"), admin_up: true, native_vlan: Some(n("VLAN")), errors: Some(5000), ..Default::default() };
+        s.switches.push(Switch { id: n("SW"), online: Some(false), poe_budget_w: Some(10.0), poe_used_w: Some(9.9), ports: vec![port], ..Default::default() });
+        s.ha = Some(HaInfo { mode: "a-p".into(), group_name: Some(n("HA")), override_enabled: true, ..Default::default() });
+        s.live = Some(LiveStatus { mem_pct: Some(90.0), cpu_pct: Some(90.0), ..Default::default() });
+        let r = analyze(Some(&doc), &s);
+        let page = |parts: &[Part]| html(&s, &r, &Options { parts: parts.to_vec(), ..Default::default() }).split_once("<h2>").unwrap().1.to_string();
+        let h = page(&[Part::Findings]);
+        assert!(!h.contains("NAME"), "{}", h.split("NAME").map(|x| &x[x.char_indices().rev().nth(80).map_or(0, |c| c.0)..]).collect::<Vec<_>>().join("\n"));
+        assert!(!h.contains("#1") && !h.contains('\u{fffd}'), "{h}");
+        assert!(h.contains("<h3>A policy allows all sources, destinations and services (2 times)</h3>"), "{h}");
+        assert!(h.contains("<h3>A policy is shadowed by an earlier one</h3>") && h.contains("<h3>An SNMP community accepts any host</h3>"), "{h}");
+        // With them, every kind of name is there.
+        let h = page(&[Part::Findings, Part::Affected]);
+        for x in ["ADM", "WAN", "LAN", "VPN", "P1", "P2", "P3", "ADDR", "S1", "S2", "S3", "PROF", "AP0", "SW", "PORT", "HA"] {
+            assert!(h.contains(&n(x)), "{x}");
+        }
+        assert!(!h.contains("NAMECOM") && !h.contains('\u{fffd}'));
     }
 
     #[test]

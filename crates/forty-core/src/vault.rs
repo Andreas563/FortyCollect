@@ -23,8 +23,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::audit::AuditHead;
 use crate::crypto::{self, b64, HybridPublicKey, RootSecret, SymKey, WrappedKey};
 use crate::error::{Error, Result};
+use crate::guard::{is_hidden, Target};
 
 const FORMAT: &str = "FortyCollect-Vault/1";
 const DATA_AAD: &[u8] = b"FortyCollect-Vault/1 data";
@@ -101,6 +103,10 @@ pub struct VaultData {
     /// Saved, unsent changes. Stored encrypted with the rest of the vault.
     #[serde(default)]
     pub drafts: Vec<Draft>,
+    /// The newest audit entry of this installation, so that a log cut off at
+    /// the end is noticed. Not taken over from a backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_head: Option<AuditHead>,
 }
 
 /// A change the user prepared but has not pushed. It holds only CLI text,
@@ -207,7 +213,7 @@ pub struct DeviceInput {
 
 fn validate_name(what: &str, s: &str) -> Result<String> {
     let t = s.trim();
-    if t.is_empty() || t.len() > 128 || t.chars().any(char::is_control) {
+    if t.is_empty() || t.len() > 128 || t.chars().any(is_hidden) {
         return Err(Error::Invalid(format!("{what} must be 1-128 printable characters")));
     }
     Ok(t.to_string())
@@ -220,6 +226,18 @@ fn validate_host(s: &str) -> Result<String> {
         && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
     if !ok {
         return Err(Error::Invalid("host must be a hostname, IPv4 or IPv6 address".into()));
+    }
+    // `010.0.0.1` or `10.1` would be read as another address than it looks like.
+    let last = t.rsplit('.').next().unwrap_or("");
+    let numeric = last.chars().all(|c| c.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x");
+    let odd = if t.contains([':', '[', ']']) {
+        let bare = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(t);
+        bare.parse::<std::net::Ipv6Addr>().is_err()
+    } else {
+        numeric && t.parse::<std::net::Ipv4Addr>().is_err()
+    };
+    if odd {
+        return Err(Error::Invalid("that is not a complete IP address".into()));
     }
     Ok(t.to_string())
 }
@@ -268,11 +286,26 @@ impl Vault {
         self.root.identity().public()
     }
 
-    /// Encrypt and atomically write the vault to disk.
-    pub fn save(&self) -> Result<()> {
-        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&self.data)?);
-        let bytes = seal_to(&plain, &self.public_key())?;
-        atomic_write(&self.path, &bytes)
+    /// Change the vault: `f` works on a copy, which replaces the open vault
+    /// only after it was written to disk. An error leaves everything as it was.
+    fn change<T>(&mut self, f: impl FnOnce(&mut VaultData) -> Result<T>) -> Result<T> {
+        let mut data = self.data.clone();
+        let out = f(&mut data)?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&data)?);
+        atomic_write(&self.path, &seal_to(&plain, &self.public_key())?)?;
+        self.data = data;
+        Ok(out)
+    }
+
+    pub fn audit_head(&self) -> Option<&AuditHead> {
+        self.data.audit_head.as_ref()
+    }
+
+    pub fn set_audit_head(&mut self, head: AuditHead) -> Result<()> {
+        self.change(|d| {
+            d.audit_head = Some(head);
+            Ok(())
+        })
     }
 
     pub fn drafts(&self) -> &[Draft] {
@@ -284,8 +317,10 @@ impl Vault {
         if drafts.len() > 10_000 {
             return Err(Error::Invalid("too many drafts".into()));
         }
-        self.data.drafts = drafts;
-        self.save()
+        self.change(|v| {
+            v.drafts = drafts;
+            Ok(())
+        })
     }
 
     pub fn summary(&self) -> Vec<CustomerSummary> {
@@ -311,96 +346,57 @@ impl Vault {
     }
 
     pub fn add_customer(&mut self, name: &str, notes: &str) -> Result<Uuid> {
-        let id = Uuid::new_v4();
-        self.data.customers.push(Customer {
-            id,
-            name: validate_name("Customer name", name)?,
-            notes: notes.to_string(),
-            sites: vec![],
-        });
-        self.save()?;
-        Ok(id)
+        let name = validate_name("Customer name", name)?;
+        self.change(|v| Ok(v.push_customer(name, notes)))
     }
 
     pub fn rename_customer(&mut self, id: Uuid, name: &str, notes: &str) -> Result<()> {
         let name = validate_name("Customer name", name)?;
-        let c = self.customer_mut(id)?;
-        c.name = name;
-        c.notes = notes.to_string();
-        self.save()
+        self.change(|v| {
+            let c = v.customer_mut(id)?;
+            c.name = name;
+            c.notes = notes.to_string();
+            Ok(())
+        })
     }
 
     pub fn delete_customer(&mut self, id: Uuid) -> Result<()> {
-        let before = self.data.customers.len();
-        self.data.customers.retain(|c| c.id != id);
-        if before == self.data.customers.len() {
-            return Err(Error::NotFound("customer".into()));
-        }
-        self.save()
+        self.change(|v| {
+            v.customer_mut(id)?;
+            v.customers.retain(|c| c.id != id);
+            Ok(())
+        })
     }
 
     pub fn add_site(&mut self, customer: Uuid, name: &str, notes: &str) -> Result<Uuid> {
         let name = validate_name("Site name", name)?;
-        let id = Uuid::new_v4();
-        self.customer_mut(customer)?.sites.push(Site {
-            id,
-            name,
-            notes: notes.to_string(),
-            devices: vec![],
-        });
-        self.save()?;
-        Ok(id)
+        self.change(|v| Ok(v.customer_mut(customer)?.push_site(name, notes)))
     }
 
     pub fn rename_site(&mut self, id: Uuid, name: &str, notes: &str) -> Result<()> {
         let name = validate_name("Site name", name)?;
-        let s = self.site_mut(id)?;
-        s.name = name;
-        s.notes = notes.to_string();
-        self.save()
+        self.change(|v| {
+            let s = v.site_mut(id)?;
+            s.name = name;
+            s.notes = notes.to_string();
+            Ok(())
+        })
     }
 
     pub fn delete_site(&mut self, id: Uuid) -> Result<()> {
-        for c in &mut self.data.customers {
-            let before = c.sites.len();
-            c.sites.retain(|s| s.id != id);
-            if c.sites.len() != before {
-                return self.save();
-            }
-        }
-        Err(Error::NotFound("site".into()))
+        self.change(|v| {
+            v.site_mut(id)?;
+            v.customers.iter_mut().for_each(|c| c.sites.retain(|s| s.id != id));
+            Ok(())
+        })
     }
 
     pub fn add_device(&mut self, site: Uuid, input: DeviceInput) -> Result<Uuid> {
-        let id = Uuid::new_v4();
-        let mut d = Device {
-            id,
-            name: String::new(),
-            host: String::new(),
-            api_port: 443,
-            ssh_port: 22,
-            tls_fingerprint: None,
-            ssh_host_key: None,
-            vdom: None,
-            notes: String::new(),
-            credentials: Credentials::default(),
-        };
-        apply_device_input(&mut d, input)?;
-        self.site_mut(site)?.devices.push(d);
-        self.save()?;
-        Ok(id)
+        self.change(|v| v.site_mut(site)?.push_device(input))
     }
 
     pub fn update_device(&mut self, id: Uuid, input: DeviceInput) -> Result<()> {
-        let d = self.device_mut(id)?;
-        let old_host = d.host.clone();
-        apply_device_input(d, input)?;
-        if d.host != old_host {
-            // A new address means the pinned identities no longer apply.
-            d.tls_fingerprint = None;
-            d.ssh_host_key = None;
-        }
-        self.save()
+        self.change(|v| v.device_mut(id)?.update(input))
     }
 
     /// Store a REST API token created on the device (API-user auto-setup).
@@ -408,90 +404,73 @@ impl Vault {
         if token.is_empty() {
             return Err(Error::Invalid("empty API token".into()));
         }
-        self.device_mut(id)?.credentials.api_token = Some(token);
-        self.save()
+        self.change(|v| {
+            v.device_mut(id)?.credentials.api_token = Some(token);
+            Ok(())
+        })
     }
 
     /// Correct the HTTPS admin port (learned from the device's `admin-sport`).
     pub fn set_api_port(&mut self, id: Uuid, port: u16) -> Result<()> {
-        self.device_mut(id)?.api_port = port;
-        self.save()
+        self.change(|v| {
+            v.device_mut(id)?.api_port = port;
+            Ok(())
+        })
     }
 
     /// Add a device with one call, or update the one that already has this
     /// address, so that trying again never makes a second copy. The customer
     /// and site are found by name or created. Nothing is saved when the input
     /// is invalid.
-    pub fn quick_add(&mut self, customer: &str, site: &str, input: DeviceInput) -> Result<Uuid> {
-        let before = self.data.clone();
-        let r = self.quick_add_inner(customer, site, input);
-        if r.is_err() {
-            self.data = before;
-        }
-        r
-    }
-
-    fn quick_add_inner(&mut self, customer: &str, site: &str, mut input: DeviceInput) -> Result<Uuid> {
+    pub fn quick_add(&mut self, customer: &str, site: &str, mut input: DeviceInput) -> Result<Uuid> {
         let cname = validate_name("Customer name", customer)?;
         let sname = validate_name("Site name", site)?;
         let host = validate_host(&input.host)?;
         let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-        let found = self.data.customers.iter().flat_map(|c| c.sites.iter().map(move |s| (c, s))).flat_map(|(c, s)| s.devices.iter().map(move |d| (c, s, d))).find(|(c, s, d)| {
-            same(&d.host, &host) && same(&c.name, &cname) && same(&s.name, &sname) && input.ssh_port.is_none_or(|p| p == d.ssh_port)
-        });
-        if let Some(d) = found.map(|(_, _, d)| d) {
-            input.name = d.name.clone();
-            input.vdom = input.vdom.or_else(|| d.vdom.clone());
-            let id = d.id;
-            self.update_device(id, input)?;
-            return Ok(id);
-        }
-        let ci = match self.data.customers.iter().position(|c| same(&c.name, &cname)) {
-            Some(i) => i,
-            None => {
-                self.data.customers.push(Customer { id: Uuid::new_v4(), name: cname, notes: String::new(), sites: vec![] });
-                self.data.customers.len() - 1
+        self.change(|v| {
+            let cid = match v.customers.iter().find(|c| same(&c.name, &cname)) {
+                Some(c) => c.id,
+                None => v.push_customer(cname, ""),
+            };
+            let customer = v.customer_mut(cid)?;
+            let sid = match customer.sites.iter().find(|s| same(&s.name, &sname)) {
+                Some(s) => s.id,
+                None => customer.push_site(sname, ""),
+            };
+            let site = v.site_mut(sid)?;
+            if let Some(d) = site.devices.iter_mut().find(|d| same(&d.host, &host) && input.ssh_port.is_none_or(|p| p == d.ssh_port)) {
+                input.name = d.name.clone();
+                input.vdom = input.vdom.or_else(|| d.vdom.clone());
+                d.update(input)?;
+                return Ok(d.id);
             }
-        };
-        let sites = &mut self.data.customers[ci].sites;
-        let site_id = match sites.iter().find(|s| same(&s.name, &sname)) {
-            Some(s) => s.id,
-            None => {
-                let id = Uuid::new_v4();
-                sites.push(Site { id, name: sname, notes: String::new(), devices: vec![] });
-                id
+            if input.name.trim().is_empty() {
+                input.name = host;
             }
-        };
-        if input.name.trim().is_empty() {
-            input.name = host;
-        }
-        self.add_device(site_id, input)
+            site.push_device(input)
+        })
     }
 
     /// Use the FortiGate's own hostname while the device is still named after
     /// its address (added with one click).
     pub fn name_from_hostname(&mut self, id: Uuid, hostname: &str) -> Result<bool> {
         let name = validate_name("Device name", hostname)?;
-        let d = self.device_mut(id)?;
+        let d = self.device(id)?;
         if d.name != d.host || d.name == name {
             return Ok(false);
         }
-        d.name = name;
-        self.save()?;
-        Ok(true)
+        self.change(|v| {
+            v.device_mut(id)?.name = name;
+            Ok(true)
+        })
     }
 
     pub fn delete_device(&mut self, id: Uuid) -> Result<()> {
-        for c in &mut self.data.customers {
-            for s in &mut c.sites {
-                let before = s.devices.len();
-                s.devices.retain(|d| d.id != id);
-                if s.devices.len() != before {
-                    return self.save();
-                }
-            }
-        }
-        Err(Error::NotFound("device".into()))
+        self.change(|v| {
+            v.device_mut(id)?;
+            v.customers.iter_mut().flat_map(|c| &mut c.sites).for_each(|s| s.devices.retain(|d| d.id != id));
+            Ok(())
+        })
     }
 
     /// Full device record including secrets. Only for the Rust connectors;
@@ -518,27 +497,40 @@ impl Vault {
         Err(Error::NotFound("device".into()))
     }
 
+    /// Where a write to this device goes, for the pop-up.
+    pub fn target(&self, id: Uuid) -> Result<Target> {
+        let d = self.device(id)?;
+        Ok(Target {
+            device_id: id,
+            label: self.device_label(id)?,
+            host: d.host.clone(),
+            api_port: d.api_port,
+            ssh_port: d.ssh_port,
+            ssh_username: d.credentials.ssh_username.clone(),
+        })
+    }
+
     pub fn pin_identity(&mut self, id: Uuid, tls: Option<String>, ssh: Option<String>) -> Result<()> {
-        let d = self.device_mut(id)?;
-        if tls.is_some() {
-            d.tls_fingerprint = tls;
-        }
-        if ssh.is_some() {
-            d.ssh_host_key = ssh;
-        }
-        self.save()
+        self.change(|v| {
+            let d = v.device_mut(id)?;
+            d.tls_fingerprint = tls.or(d.tls_fingerprint.take());
+            d.ssh_host_key = ssh.or(d.ssh_host_key.take());
+            Ok(())
+        })
     }
 
     /// Forget a pinned identity so it is asked for again on next connect.
     pub fn clear_pin(&mut self, id: Uuid, tls: bool, ssh: bool) -> Result<()> {
-        let d = self.device_mut(id)?;
-        if tls {
-            d.tls_fingerprint = None;
-        }
-        if ssh {
-            d.ssh_host_key = None;
-        }
-        self.save()
+        self.change(|v| {
+            let d = v.device_mut(id)?;
+            if tls {
+                d.tls_fingerprint = None;
+            }
+            if ssh {
+                d.ssh_host_key = None;
+            }
+            Ok(())
+        })
     }
 
     /// Produce an encrypted backup that only `recipient` can open.
@@ -548,6 +540,7 @@ impl Vault {
     }
 
     /// Replace the vault contents with a backup made for this installation.
+    /// The vault it replaces is kept, still encrypted, as `<vault>.before-import`.
     pub fn import_backup(&mut self, bytes: &[u8]) -> Result<()> {
         let env: Envelope = serde_json::from_slice(bytes)?;
         if env.format != FORMAT {
@@ -556,21 +549,36 @@ impl Vault {
         let dek = crypto::unwrap_key(&env.wrapped_dek, &self.root.identity())
             .map_err(|_| Error::Invalid("this backup was made for a different installation".into()))?;
         let plain = dek.open(&env.data, DATA_AAD)?;
-        self.data = serde_json::from_slice(&plain)?;
-        self.save()
+        let data: VaultData = serde_json::from_slice(&plain)?;
+        if self.path.exists() {
+            let mut old = self.path.clone().into_os_string();
+            old.push(".before-import");
+            atomic_write(Path::new(&old), &fs::read(&self.path)?)?;
+        }
+        self.change(|v| {
+            let head = v.audit_head.take();
+            *v = VaultData { audit_head: head, ..data };
+            Ok(())
+        })
+    }
+}
+
+impl VaultData {
+    fn push_customer(&mut self, name: String, notes: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        self.customers.push(Customer { id, name, notes: notes.to_string(), sites: vec![] });
+        id
     }
 
     fn customer_mut(&mut self, id: Uuid) -> Result<&mut Customer> {
-        self.data
-            .customers
+        self.customers
             .iter_mut()
             .find(|c| c.id == id)
             .ok_or_else(|| Error::NotFound("customer".into()))
     }
 
     fn site_mut(&mut self, id: Uuid) -> Result<&mut Site> {
-        self.data
-            .customers
+        self.customers
             .iter_mut()
             .flat_map(|c| &mut c.sites)
             .find(|s| s.id == id)
@@ -578,13 +586,54 @@ impl Vault {
     }
 
     fn device_mut(&mut self, id: Uuid) -> Result<&mut Device> {
-        self.data
-            .customers
+        self.customers
             .iter_mut()
             .flat_map(|c| &mut c.sites)
             .flat_map(|s| &mut s.devices)
             .find(|d| d.id == id)
             .ok_or_else(|| Error::NotFound("device".into()))
+    }
+}
+
+impl Customer {
+    fn push_site(&mut self, name: String, notes: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        self.sites.push(Site { id, name, notes: notes.to_string(), devices: vec![] });
+        id
+    }
+}
+
+impl Site {
+    fn push_device(&mut self, input: DeviceInput) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        let mut d = Device {
+            id,
+            name: String::new(),
+            host: String::new(),
+            api_port: 443,
+            ssh_port: 22,
+            tls_fingerprint: None,
+            ssh_host_key: None,
+            vdom: None,
+            notes: String::new(),
+            credentials: Credentials::default(),
+        };
+        apply_device_input(&mut d, input)?;
+        self.devices.push(d);
+        Ok(id)
+    }
+}
+
+impl Device {
+    fn update(&mut self, input: DeviceInput) -> Result<()> {
+        let old_host = self.host.clone();
+        apply_device_input(self, input)?;
+        if self.host != old_host {
+            // A new address means the pinned identities no longer apply.
+            self.tls_fingerprint = None;
+            self.ssh_host_key = None;
+        }
+        Ok(())
     }
 }
 
@@ -603,6 +652,9 @@ fn apply_device_input(d: &mut Device, i: DeviceInput) -> Result<()> {
     }
     if let Some(u) = i.ssh_username {
         let u = u.trim().to_string();
+        if u.len() > 128 || u.chars().any(is_hidden) {
+            return Err(Error::Invalid("the SSH username must be printable characters".into()));
+        }
         d.credentials.ssh_username = if u.is_empty() { None } else { Some(u) };
     }
     apply_secret(&mut d.credentials.api_token, i.api_token);
@@ -642,26 +694,28 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         path.file_name().and_then(|s| s.to_str()).unwrap_or("vault"),
         Uuid::new_v4()
     ));
-    {
-        let mut f = fs::File::create(&tmp)?;
+    let write = || -> std::io::Result<()> {
+        let mut f = private(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
-    restrict_permissions(&tmp);
-    fs::rename(&tmp, path)?;
-    Ok(())
+        fs::rename(&tmp, path)?;
+        // The rename itself must also survive a power cut.
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.into()
+    })
 }
 
-#[cfg(unix)]
-fn restrict_permissions(p: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_p: &Path) {
-    // On Windows the file lives in the user's %APPDATA%, which is already
-    // restricted to that user by its ACL.
+/// New files are readable by this user only, from the first byte. On Windows
+/// they are in the user's %APPDATA%, which its ACL already limits.
+pub(crate) fn private(o: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
+    o
 }
 
 #[cfg(test)]
@@ -748,6 +802,49 @@ mod tests {
     }
 
     #[test]
+    fn import_keeps_the_replaced_vault_and_the_audit_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = RootSecret::generate();
+        let mut v = Vault::open(dir.path().join("v.json"), root.clone()).unwrap();
+        v.add_customer("Old", "").unwrap();
+        let backup = v.export_backup(&v.public_key()).unwrap();
+        v.add_customer("New", "").unwrap();
+        v.set_audit_head(AuditHead { seq: 7, hash: "h".into() }).unwrap();
+        v.import_backup(&backup).unwrap();
+        assert_eq!(v.summary().len(), 1);
+        assert_eq!(v.audit_head().unwrap().seq, 7);
+        let kept = Vault::open(dir.path().join("v.json.before-import"), root).unwrap();
+        assert_eq!(kept.summary().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_change_leaves_the_open_vault_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().join("sub/v.json"), RootSecret::generate()).unwrap();
+        let c = v.add_customer("A", "").unwrap();
+        let s = v.add_site(c, "S", "").unwrap();
+        let d = v.add_device(s, input("fw")).unwrap();
+        // A valid name with a bad address must not change the name either.
+        assert!(v.update_device(d, DeviceInput { name: "other".into(), host: "bad host".into(), ..Default::default() }).is_err());
+        assert_eq!(v.device(d).unwrap().name, "fw");
+        // The disk refuses: the open vault must match what is stored.
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub"), "x").unwrap();
+        assert!(v.add_customer("B", "").is_err() && v.delete_device(d).is_err());
+        assert_eq!(v.summary().len(), 1);
+        assert!(v.device(d).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        atomic_write(&dir.path().join("x"), b"1").unwrap();
+        assert_eq!(fs::metadata(dir.path().join("x")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
     fn rejects_bad_input() {
         let dir = tempfile::tempdir().unwrap();
         let mut v = Vault::open(dir.path().join("v.json"), RootSecret::generate()).unwrap();
@@ -757,6 +854,13 @@ mod tests {
         let mut i = input("fw");
         i.host = "10.0.0.1; rm -rf".into();
         assert!(v.add_device(s, i).is_err());
+        for h in ["010.0.0.1", "10.1", "0x7f.1", "1.2.3.4.5", "10.0.0.1:443", "[fd00::1", "a:b"] {
+            assert!(v.add_device(s, DeviceInput { host: h.into(), ..input("fw") }).is_err(), "{h}");
+        }
+        for h in ["fw.example.com", "fw-1", "10.0.0.1", "fd00::1", "[fd00::1]"] {
+            assert!(v.add_device(s, DeviceInput { host: h.into(), ..input("fw") }).is_ok(), "{h}");
+        }
+        assert!(v.add_device(s, DeviceInput { ssh_username: Some("adm\u{202e}in".into()), ..input("fw") }).is_err());
     }
 
     #[test]

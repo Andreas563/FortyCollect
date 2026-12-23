@@ -56,9 +56,13 @@ fn secret_at(line: &str) -> Option<usize> {
         let (name, value) = rest.split_once(' ')?;
         return (is_secret_name(name) && !is_plain_choice(value)).then_some(start + name.len() + 1);
     }
-    // `"password": "value"` in a JSON body.
-    let (k, v) = line.trim_start().strip_prefix('"')?.split_once("\":")?;
-    (is_secret_name(k) && !is_plain_choice(v)).then(|| line.len() - v.len() + 1)
+    // `"password": "value"` anywhere in a line of JSON.
+    line.match_indices("\":").find_map(|(i, _)| {
+        let name = line[..i].rsplit('"').next()?;
+        let value = line[i + 2..].trim_start();
+        let plain = is_plain_choice(value) || ["\"\"", "null", "true", "false"].iter().any(|p| value.starts_with(p));
+        (is_secret_name(name) && !plain).then(|| line.len() - value.len())
+    })
 }
 
 /// Replace every secret value with [`MASK`]. Other text stays as it is.
@@ -125,6 +129,32 @@ mod tests {
         assert_eq!(redact("set two-factor disable\nset password disable"), "set two-factor disable\nset password disable");
         assert!(!redact("New API key: abc123\n").contains("abc123"));
         assert_eq!(redact("  \"name\": \"x\",\n  \"passwd\": \"y\"\n"), "  \"name\": \"x\",\n  \"passwd\": ********\n");
+    }
+
+    #[test]
+    fn hides_secrets_in_json() {
+        assert_eq!(redact("\"password\":éabc"), "\"password\":********");
+        assert_eq!(redact("\"password\":\"x\"\nnext"), "\"password\":********\nnext");
+        assert_eq!(redact("\"password\": \"é\""), "\"password\": ********");
+        assert_eq!(redact("{\"name\":\"a\",\"password\":null,\"psksecret\":\"x,y\"}"), "{\"name\":\"a\",\"password\":null,\"psksecret\":********");
+        assert_eq!(redact("{\"status\":\"error\",\"password\":\"\"}"), "{\"status\":\"error\",\"password\":\"\"}");
+    }
+
+    /// Every mix of the pieces the masking looks for and odd text around them.
+    #[test]
+    fn never_panics() {
+        let parts = ["", " ", "\u{3000}", "é", "İ", "😀", "\"", "\\", "\n", "\r", "set ", "# set ", "password", " ENC ", "\":", "New API key:", "-----BEGIN", "PRIVATE KEY", "-----END", "\u{0}"];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    for d in parts {
+                        redact(&[a, b, c, d].concat());
+                        redact(&["\"password", a, b, c, d].concat());
+                        redact(&["set password", a, b, c, d].concat());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -577,7 +577,7 @@ pub async fn confirm_and_send(app: &App, id: Uuid, digest: String) -> CmdResult<
                 None => (AuditEvent::Sent, format!("sent; response: {}", cut(&output)), true, output, None),
             }
         }
-        Err(e) => (AuditEvent::Failed, format!("send failed: {e}"), false, e, None),
+        Err(e) => (AuditEvent::Failed, format!("send failed: {e}"), false, redact(&e), None),
     };
     let note = log_result(app, event, &staged, detail);
     let mut errors = if sent && matches!(staged.action, WriteAction::Cli { .. }) { forty_net::ssh::detect_errors(&output) } else { vec![] };

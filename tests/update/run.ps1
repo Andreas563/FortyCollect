@@ -83,8 +83,11 @@ try {
   Start-Process "$env:LOCALAPPDATA/FortyCollect/uninstall.exe" -ArgumentList "/S" -Wait
   Start-Sleep 5
 
-  Start-Process msiexec -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
-  $machine = "$env:ProgramFiles/FortyCollect/fortycollect.exe"
+  $r = Start-Process msiexec -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart", "/l*v", "`"$work\msi.log`"" -Wait -PassThru
+  # The MSI reuses the folder of an earlier Setup, if there was one.
+  $machine = "$env:ProgramFiles/FortyCollect/fortycollect.exe", $user | Where-Object { Test-Path $_ } | Select-Object -First 1
+  Write-Host "MSI exit code $($r.ExitCode), installed at $machine"
+  if (-not $machine) { Get-Content "$work\msi.log" -Tail 60; $machine = $user }
   Test-Update "MSI" $machine $machine
 
   New-Item -ItemType Directory -Force "$work/portable" | Out-Null

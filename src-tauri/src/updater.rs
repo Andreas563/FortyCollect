@@ -60,10 +60,11 @@ fn kind(exe: &Path) -> Kind {
     if !cfg!(windows) {
         return Kind::Other;
     }
-    if exe.with_file_name("uninstall.exe").is_file() {
-        Kind::Setup
-    } else if ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os).any(|p| exe.starts_with(p)) {
+    // The build marks the program inside the MSI.
+    if matches!(tauri::utils::platform::bundle_type(), Some(tauri::utils::config::BundleType::Msi)) {
         Kind::Msi
+    } else if exe.with_file_name("uninstall.exe").is_file() {
+        Kind::Setup
     } else {
         Kind::Portable
     }

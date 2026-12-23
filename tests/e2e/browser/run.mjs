@@ -1,7 +1,7 @@
 // Drives the real UI against the pretend FortiGates and compares what they
 // received with what the pop-ups showed.
 import { chromium } from "playwright";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 
 const URL_ = "http://localhost:8088";
@@ -42,6 +42,10 @@ const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
 const page = await ctx.newPage();
 page.setDefaultTimeout(30000);
+// Every short message, with its time, to explain a failed step.
+const toasts = [];
+const clock = () => new Date().toISOString().slice(11, 23);
+page.on("console", (m) => m.text().startsWith("toast:") && toasts.push(`${clock()} ${m.text().slice(6)}`));
 const problems = [];
 page.on("console", (m) => m.type() === "error" && problems.push(m.text()));
 page.on("pageerror", (e) => problems.push(String(e)));
@@ -59,6 +63,14 @@ async function connect(address, password) {
 try {
   // ----- First start
   await page.goto(URL_);
+  // Only in the page itself: the report preview is a frame that allows no scripts.
+  await page.evaluate(() => {
+    let last = "";
+    new MutationObserver(() => {
+      const t = document.querySelector(".toast")?.textContent ?? "";
+      if (t !== last) console.log(`toast:${(last = t) || "(gone)"}`);
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
   await page.getByText("Choose a passphrase").waitFor();
   await page.locator('input[type="password"]').nth(0).fill("short");
   ok(await btn("Start").isDisabled(), "short passphrase not accepted");
@@ -82,8 +94,9 @@ try {
   const shown = lines(await modal.locator("pre.payload").innerText());
   await shot("04-api-user-popup");
   await modal.getByRole("button", { name: "Send these commands" }).click(); // click two
-  await page.locator(".toast", { hasText: "API user" }).waitFor();
   await page.getByText("Live: ").waitFor();
+  // The next message replaces this one within half a second.
+  ok(toasts.some((t) => t.includes('API user "fortycollect" created')), "the new API user is reported", toasts.join(" | "));
   let after = await record("fgt74");
   ok(JSON.stringify(after.typed.slice(before.typed.length).map((l) => l.trimEnd())) === JSON.stringify(shown), "7.4: the FortiGate received exactly the lines in the pop-up", JSON.stringify([after.typed.slice(before.typed.length), shown]));
   ok((await page.locator("h1").first().innerText()) === "fw-office", "opened, and named after its hostname");
@@ -118,8 +131,36 @@ try {
   await nav("Sessions");
   await page.locator("main").getByRole("button", { name: /Load|Refresh|Apply|Search/ }).first().click();
   await page.locator("main").getByText("10.0.10.20").first().waitFor();
+  ok(await page.locator("main").getByText("[2001:db8:10::25]").isVisible(), "IPv4 and IPv6 sessions are shown together");
   await shot("view-sessions");
-  ok(true, "view: Sessions");
+  await page.getByLabel("IP version").selectOption("ipv6");
+  await page.locator("main").getByRole("button", { name: "Refresh" }).click();
+  await page.locator("main").getByText("10.0.10.20").first().waitFor({ state: "detached" });
+  ok((await page.locator(".fv-table tbody tr").count()) === 1, "only IPv6 sessions when asked for");
+
+  // ----- Customer report
+  await nav("Customer report");
+  const preview = page.frameLocator('iframe[title="Preview of the report"]');
+  await preview.locator("h1").waitFor();
+  await page.locator('textarea[name="note"]').fill("Reviewed today <b>bold</b>");
+  await preview.getByText("Reviewed today <b>bold</b>").waitFor();
+  ok((await preview.locator("h2").allInnerTexts()).join("|") === "Recommendations|Firmware|Interfaces|Switches|Wi-Fi|VPN", "report: the chosen parts, without the policies", (await preview.locator("h2").allInnerTexts()).join("|"));
+  await page.waitForTimeout(300);
+  await shot("13-report");
+  const rep = page.waitForEvent("download");
+  await btn("Save report…").click();
+  const file = await rep;
+  const saved = readFileSync(await file.path(), "utf8");
+  ok(/^FortiGate-report-fw-office-[-0-9]+\.html$/.test(file.suggestedFilename()), "report: saved with a clear name", file.suggestedFilename());
+  ok(saved === (await page.locator("iframe").getAttribute("srcdoc")), "report: the file is exactly the preview");
+  ok(!saved.includes(PW) && !saved.includes((await record("fgt74")).token) && !/ ENC |https?:|<script/.test(saved), "report: no secrets, links or scripts");
+  const alone = await ctx.newPage();
+  const loads = [];
+  alone.on("request", (r) => loads.push(r.url()));
+  await alone.setContent(saved);
+  await alone.screenshot({ path: "/out/14-report-file.png", fullPage: true });
+  ok(loads.length === 0, "report: loads nothing", loads.join(" "));
+  await alone.close();
   await nav("Logs");
   await page.locator("main").getByRole("button", { name: /Load|Refresh/ }).first().click();
   await page.locator("main").getByText("192.0.2.80").first().waitFor();
@@ -218,6 +259,20 @@ try {
     await nav("Sessions");
     await page.locator("main").getByRole("button", { name: /Load|Refresh|Apply|Search/ }).first().click();
     await page.locator("main").getByText("10.0.10.20").first().waitFor();
+    if (host === "fgt76") {
+      ok(await page.locator("main").getByText("10.0.20.5").first().isVisible(), `${name}: sessions of both VDOMs`);
+      await shot("view-sessions-vdoms");
+      await page.getByLabel("VDOM", { exact: true }).selectOption("guest");
+      await page.locator("main").getByRole("button", { name: "Refresh" }).click();
+      await page.locator("main").getByText("10.0.10.20").first().waitFor({ state: "detached" });
+      ok((await page.locator(".fv-table tbody tr").count()) === 4, `${name}: one VDOM when asked for`);
+    }
+    if (host === "fgt80") {
+      await page.locator('input[placeholder="Source IP"]').fill("10.0.10.21");
+      await page.locator("main").getByRole("button", { name: "Refresh" }).click();
+      await page.locator("main").getByText("10.0.10.20").first().waitFor({ state: "detached" });
+      ok((await page.locator(".fv-table tbody tr").count()) === 10, `${name}: a filter FortiOS ignores is still applied`);
+    }
     const r = (await record(host)).requests;
     const odd = r.filter((x) => !x.startsWith("GET ") && !x.startsWith("POST /api/v2/monitor/system/config/backup"));
     ok(odd.length === 0, `${name}: only reads over the API`, odd.join("; "));
@@ -266,6 +321,7 @@ try {
 } catch (e) {
   failed++;
   console.log("FAIL", String(e).slice(0, 1500));
+  console.log(`At ${clock()}. Messages shown:\n${toasts.join("\n")}`);
   await shot("error").catch(() => undefined);
 }
 // The refused passphrases, the locked session and the one refused push are
@@ -274,6 +330,7 @@ const refused = problems.filter((p) => /status of 400/.test(p));
 ok(refused.length === 1, "only the refused push failed", String(refused.length));
 const odd = problems.filter((p) => !/status of 40[013]/.test(p));
 ok(odd.length === 0, "no errors in the browser console", odd.slice(0, 5).join(" | "));
+writeFileSync("/out/messages.txt", toasts.join("\n"));
 writeFileSync("/out/result.txt", failed ? `${failed} failed\n` : "all passed\n");
 console.log(failed ? `${failed} check(s) failed` : "All checks passed");
 await browser.close();

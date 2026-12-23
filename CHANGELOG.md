@@ -2,6 +2,13 @@
 
 The section of a version is shown in the app when that update is offered.
 
+## 0.7.0
+
+- Customer report: one file to hand to a customer. You choose the parts and see a preview of exactly what is saved. It never holds passwords, keys, comments or CLI.
+- Sessions show IPv4 and IPv6, from every VDOM or the one you choose, and say so if a VDOM could not be read.
+- Broad policies and internet traffic are judged correctly when VDOMs use the same policy ID, and for IPv6.
+- Large session lists open faster.
+
 ## 0.6.1
 
 - Safer sending: nothing is sent if the FortiGate's address, port, username or name changed after the pop-up opened, or if the text has characters that do not show.

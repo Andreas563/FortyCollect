@@ -19,7 +19,7 @@ Runs locally on Windows, or in [Docker](#docker) on a server of your own. Built 
 * **Overview**: system, HA, routing, SD-WAN, VPN, firewall objects, interfaces, and live CPU, memory and sessions.
 * **Switch topology**: FortiGate → FortiSwitch tree from live FortiLink/ISL data, per-port view (link, PoE, VLANs, peers) and suggestions (single uplinks, PoE budget, firmware drift, offline switches).
 * **Wi-Fi AP fan**: every FortiAP as a blade grouped by location, length = clients, colour = health (channel load, noise, clients, offline), with co-channel and 2.4 GHz suggestions.
-* **Sessions**: FortiGate-style session table with filters, top talkers and suggestions (port scans, SMB/RDP to or from the internet, public DNS bypass, traffic on any/any policies).
+* **Sessions**: FortiGate-style session table for IPv4 and IPv6, over every VDOM or one of them, with filters, top talkers and suggestions (port scans, SMB/RDP to or from the internet, public DNS bypass, traffic on any/any policies).
 * **Write mode and change list**: turning on write mode sends nothing; it shows edit fields and Push buttons. Every edit or fix lands in the **Changes** list at the top, which can be **saved** (encrypted, no push) and **pushed** per selection. The push pop-up shows the exact CLI per FortiGate, and the result view flags FortiOS errors (`entry not found in datasource`, `Command fail` …) with the full output for debugging.
 * **Editing**: firewall policies (name, status, action, NAT, log, addresses, services, schedule, comments), interfaces (alias, description, admin access, role, status) and FortiSwitch ports (native, tagged and untagged VLANs, 802.1X security policy, status, PoE, bulk edit). Only changed attributes are sent, wrapped in `config vdom` / `config global` on multi-VDOM FortiGates.
 * **Policies** in FortiGate order with collapsible sections (global labels) and a VDOM selector. **All tables** sort (↑/↓), resize, reorder and hide columns.
@@ -27,6 +27,7 @@ Runs locally on Windows, or in [Docker](#docker) on a server of your own. Built 
 * **Clients**: fan of APs and switches with every client (IP, VLAN, SSID, AP, switch port), merged by MAC address from several sources.
 * **Logs**: forward, local, event and security logs from memory, disk or FortiAnalyzer, with server-side filters.
 * **Best practice & cleanup**: admin exposure (HTTP is not flagged when HTTPS redirect is on or a local-in deny/negate policy covers the interface), 2FA, any/any and shadowed policies, logging, unused objects, HA, wireless, IPsec crypto, live health. Each fix comes with the exact CLI.
+* **Customer report**: one HTML file to hand over, with the parts you choose and a preview of exactly what is saved. It never holds passwords, keys, comments or CLI, and it loads nothing from the internet.
 * **Troubleshoot**: about 50 commands (system, routing, sessions, policy lookup, VPN, FortiSwitch, Wi-Fi), ping/traceroute, playbooks, and debug/sniffer commands that push in write mode and keep the session open to capture output.
 
 ## Security model

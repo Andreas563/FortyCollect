@@ -1,8 +1,12 @@
-import { useState } from "react";
-import { errText, fmtBytes, fmtDuration, net, SessionFilter, SessionReport, SnapshotView } from "../api";
+import { useMemo, useState } from "react";
+import { errText, fmtBytes, fmtDuration, net, Session, SessionFilter, SessionReport, SnapshotView } from "../api";
 import { useTrust } from "./TrustDialog";
 
-const PROTO_ICON: Record<string, string> = { tcp: "TCP", udp: "UDP", icmp: "ICMP" };
+const PROTO_ICON: Record<string, string> = { tcp: "TCP", udp: "UDP", icmp: "ICMP", icmp6: "ICMPv6" };
+/** Rows drawn at first, and for each "Show more". */
+const STEP = 300;
+/** An IPv6 address needs brackets before a port. */
+const beforePort = (ip: string) => (ip.includes(":") ? `[${ip}]` : ip);
 
 export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
   const [f, setF] = useState<SessionFilter>({ count: 1000 });
@@ -11,7 +15,22 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [sortKey, setSortKey] = useState<"bytes" | "duration" | "src" | "dst">("bytes");
+  const [limit, setLimit] = useState(STEP);
   const ask = useTrust();
+  const vdoms = v.snapshot.system.vdom_mode ? v.snapshot.system.vdoms : [];
+  const ql = q.trim().toLowerCase();
+  const rows = useMemo(() => {
+    const num = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+    const by: Record<typeof sortKey, (a: Session, b: Session) => number> = {
+      duration: (a, b) => b.duration_s - a.duration_s,
+      src: (a, b) => num(a.src, b.src),
+      dst: (a, b) => num(a.dst, b.dst),
+      bytes: (a, b) => b.sent_bytes + b.rcvd_bytes - (a.sent_bytes + a.rcvd_bytes),
+    };
+    return (r?.sessions ?? [])
+      .filter((s) => !ql || [s.src, s.dst, String(s.dport), s.app ?? "", s.srcintf, s.dstintf, s.user ?? "", s.vdom ?? "", String(s.policy_id ?? "")].some((x) => x.toLowerCase().includes(ql)))
+      .sort(by[sortKey]);
+  }, [r, ql, sortKey]);
 
   if (!v.device_id) {
     return (
@@ -31,6 +50,7 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
         const o = await net.sessionsFetch(deviceId, filter);
         if (o.status === "ok") {
           setR(o.report);
+          setLimit(STEP);
           break;
         }
         if (o.status === "failed") {
@@ -46,27 +66,15 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
     }
   }
 
+  const clear = () => {
+    setF({ count: f.count });
+    load({ count: f.count });
+  };
   const apply = (nf: SessionFilter) => {
-    const merged = { count: f.count, ...nf };
+    const merged = { ...nf, count: f.count, vdom: nf.vdom ?? f.vdom, family: f.family };
     setF(merged);
     load(merged);
   };
-
-  const ql = q.trim().toLowerCase();
-  const rows = (r?.sessions ?? [])
-    .filter((s) => !ql || [s.src, s.dst, String(s.dport), s.app ?? "", s.srcintf, s.dstintf, s.user ?? "", String(s.policy_id ?? "")].some((x) => x.toLowerCase().includes(ql)))
-    .sort((a, b) => {
-      switch (sortKey) {
-        case "duration":
-          return b.duration_s - a.duration_s;
-        case "src":
-          return a.src.localeCompare(b.src, undefined, { numeric: true });
-        case "dst":
-          return a.dst.localeCompare(b.dst, undefined, { numeric: true });
-        default:
-          return b.sent_bytes + b.rcvd_bytes - (a.sent_bytes + a.rcvd_bytes);
-      }
-    });
 
   return (
     <div className="page">
@@ -83,7 +91,20 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
         <input placeholder="Destination IP" value={f.dstaddr ?? ""} onChange={(e) => setF({ ...f, dstaddr: e.target.value || null })} />
         <input placeholder="Dst port" type="number" style={{ width: 100 }} value={f.dstport ?? ""} onChange={(e) => setF({ ...f, dstport: e.target.value ? Number(e.target.value) : null })} />
         <input placeholder="Policy ID" type="number" style={{ width: 100 }} value={f.policyid ?? ""} onChange={(e) => setF({ ...f, policyid: e.target.value ? Number(e.target.value) : null })} />
-        <select value={f.count ?? 1000} onChange={(e) => setF({ ...f, count: Number(e.target.value) })}>
+        {vdoms.length > 1 && (
+          <select aria-label="VDOM" value={f.vdom ?? ""} onChange={(e) => setF({ ...f, vdom: e.target.value || null })}>
+            <option value="">All VDOMs</option>
+            {vdoms.map((d) => (
+              <option key={d}>{d}</option>
+            ))}
+          </select>
+        )}
+        <select aria-label="IP version" value={f.family ?? ""} onChange={(e) => setF({ ...f, family: (e.target.value || null) as SessionFilter["family"] })}>
+          <option value="">IPv4 and IPv6</option>
+          <option value="ipv4">IPv4 only</option>
+          <option value="ipv6">IPv6 only</option>
+        </select>
+        <select aria-label="Most sessions" value={f.count ?? 1000} onChange={(e) => setF({ ...f, count: Number(e.target.value) })}>
           {[200, 1000, 2000, 5000].map((n) => (
             <option key={n} value={n}>
               max {n}
@@ -93,19 +114,27 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
         <button className="btn btn-primary" onClick={() => load()} disabled={busy}>
           {busy ? "Loading…" : r ? "Refresh" : "Load sessions"}
         </button>
-        <button className="btn btn-ghost" onClick={() => apply({})}>
+        <button className="btn btn-ghost" onClick={clear}>
           Clear filters
         </button>
         <span className="grow" />
         <input placeholder="Search in results…" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       {error && <div className="callout callout-error">{error}</div>}
+      {r && r.notes.length > 0 && (
+        <div className="callout callout-warn">
+          {r.notes.map((n) => (
+            <div key={n}>{n}</div>
+          ))}
+        </div>
+      )}
 
       <div className="split-r">
         <div className="card fv">
           <table className="table fv-table">
             <thead>
               <tr>
+                {vdoms.length > 1 && <th>VDOM</th>}
                 <th className="clickable" onClick={() => setSortKey("src")}>Source</th>
                 <th className="clickable" onClick={() => setSortKey("dst")}>Destination</th>
                 <th>Application</th>
@@ -118,10 +147,11 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
               </tr>
             </thead>
             <tbody>
-              {rows.slice(0, 2000).map((s, i) => (
+              {rows.slice(0, limit).map((s, i) => (
                 <tr key={i}>
+                  {vdoms.length > 1 && <td className="small">{s.vdom}</td>}
                   <td>
-                    <span className="mono">{s.src}</span>
+                    <span className="mono">{beforePort(s.src)}</span>
                     <span className="muted">:{s.sport}</span>
                     {s.user && <div className="small">👤 {s.user}</div>}
                     {s.nat_src && <div className="small muted">NAT {s.nat_src}</div>}
@@ -134,7 +164,7 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
                   <td>
                     <span className="tag">{PROTO_ICON[s.proto] ?? s.proto}</span> {s.dport || ""}
                   </td>
-                  <td>{s.policy_id != null && <button className="link" onClick={() => apply({ policyid: s.policy_id })}>{s.policy_id}</button>}</td>
+                  <td>{s.policy_id != null && <button className="link" onClick={() => apply({ policyid: s.policy_id, vdom: s.vdom })}>{s.policy_id}</button>}</td>
                   <td className="small">
                     {s.srcintf} → {s.dstintf}
                   </td>
@@ -147,13 +177,18 @@ export function Sessions({ v, label }: { v: SnapshotView; label: string }) {
               ))}
               {!r && !busy && (
                 <tr>
-                  <td colSpan={9} className="muted">
+                  <td colSpan={vdoms.length > 1 ? 10 : 9} className="muted">
                     Press "Load sessions" to read the session table (read-only).
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+          {rows.length > limit && (
+            <button className="btn btn-ghost" onClick={() => setLimit(limit + STEP)}>
+              Show more ({(rows.length - limit).toLocaleString()} left)
+            </button>
+          )}
         </div>
         <div className="side">
           <div className="card">

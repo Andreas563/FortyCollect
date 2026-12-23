@@ -83,7 +83,7 @@ fn q(s: &str) -> String {
 }
 
 /// Interfaces that face the internet: role wan, SD-WAN members, or named wan*.
-fn wan_interfaces(s: &Snapshot) -> HashSet<String> {
+pub fn wan_interfaces(s: &Snapshot) -> HashSet<String> {
     let mut w: HashSet<String> = s
         .interfaces
         .iter()
@@ -1054,7 +1054,7 @@ fn live_checks(c: &mut Ctx) {
                     "Wireless",
                     format!("{} radio {} channel utilisation {:.0}%", a.name, r.id, r.channel_util_pct.unwrap_or(0.0)),
                     "A busy channel means slow Wi-Fi. Check for neighbouring APs on the same channel, narrow the channel width, or add capacity.",
-                    vec![format!("channel {:?}, {} clients", r.oper_channel, r.clients.unwrap_or(0))],
+                    vec![format!("channel {}, {} clients", r.oper_channel.map_or("unknown".into(), |c| c.to_string()), r.clients.unwrap_or(0))],
                     None,
                     None,
                 );

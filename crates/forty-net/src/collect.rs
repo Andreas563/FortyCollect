@@ -10,7 +10,6 @@ use forty_core::fortios::model::{AccessPoint, HaPeer, LiveStatus, Radio, Snapsho
 use serde_json::Value;
 
 use crate::rest::RestClient;
-use crate::ssh::SshSession;
 use crate::NetError;
 
 pub fn num(v: &Value, keys: &[&str]) -> Option<f64> {
@@ -85,10 +84,17 @@ pub struct Collected {
     pub config: Option<ConfigDoc>,
     /// The raw configuration text, kept for revisions.
     pub config_text: Option<String>,
+    /// The configuration was read over SSH because the API did not give it.
+    pub config_over_ssh: bool,
     pub warnings: Vec<String>,
 }
 
-pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &str, say: &(dyn Fn(String) + Send + Sync)) -> Result<Collected, NetError> {
+/// `ssh_config` reads the configuration over SSH. It is only called when the
+/// API does not give it, and answers `None` without SSH credentials.
+pub async fn collect_live<F>(rest: &RestClient, ssh_config: impl FnOnce() -> F, label: &str, say: &(dyn Fn(String) + Send + Sync)) -> Result<Collected, NetError>
+where
+    F: std::future::Future<Output = Result<Option<String>, NetError>>,
+{
     let mut warnings = Vec::new();
     say("HTTPS: reading system status".into());
 
@@ -100,24 +106,26 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     let fos = text(&status, &["version"]).and_then(|v| FosVersion::find(&v));
     let post_first = fos.map(|v| v.at_least(7, 6)).unwrap_or(false);
     say(format!("HTTPS: FortiOS {} — downloading the configuration backup", fos.map(|v| v.to_string()).unwrap_or_else(|| "?".into())));
-    let mut config_text = match rest.backup_config(post_first).await {
+    let mut config_over_ssh = false;
+    let config_text = match rest.backup_config(post_first).await {
         Ok(t) if t.contains("config system") => Some(t),
-        Ok(_) => None,
-        Err(e) => {
-            warnings.push(format!("Config backup over the API failed ({e})"));
-            None
-        }
-    };
-    if config_text.is_none() {
-        if let Some(s) = ssh {
-            say("SSH: reading the configuration (show full-configuration)".into());
-            match s.read("show full-configuration").await {
-                Ok(t) if t.contains("config system") => config_text = Some(t),
-                Ok(t) => warnings.push(format!("Config over SSH returned no configuration: {}", t.chars().take(200).collect::<String>())),
-                Err(e) => warnings.push(format!("Config over SSH failed ({e})")),
+        other => match ssh_config().await {
+            Ok(Some(t)) => {
+                config_over_ssh = true;
+                Some(t)
             }
-        }
-    }
+            Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Err(e),
+            ssh => {
+                if let Err(e) = other {
+                    warnings.push(format!("Config backup over the API failed ({e})"));
+                }
+                if let Err(e) = ssh {
+                    warnings.push(format!("Config over SSH failed ({e})"));
+                }
+                None
+            }
+        },
+    };
     let config = config_text.as_deref().and_then(|t| parse(t).ok());
     let mut snap = match &config {
         Some(d) => Snapshot::from_config(d, label),
@@ -146,8 +154,24 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     say("HTTPS: reading live status (resources, interfaces, switches, APs, VPN)".into());
     let mut live = LiveStatus::default();
 
+    let multi = snap.system.vdom_mode;
+    let all = if multi { "?vdom=*" } else { "" };
+    let p = |path: &str| format!("/api/v2/monitor/{path}");
+    let usage = p("system/resource/usage?interval=1-min&scope=global");
+    let state = p("web-ui/state");
+    let peers = p("system/ha-peer");
+    let interfaces = p("system/interface?include_vlan=true&include_aggregate=true");
+    let policies = p(&format!("firewall/policy{all}"));
+    let switches = p(&format!("switch-controller/managed-switch/status{all}"));
+    let aps = p(&format!("wifi/managed_ap{all}"));
+    let ipsec = p(&format!("vpn/ipsec{all}"));
+    let mut paths = vec![usage.clone(), state.clone(), interfaces.clone(), policies.clone(), switches.clone(), aps.clone()];
+    paths.extend(snap.ha.is_some().then(|| peers.clone()));
+    paths.extend((!snap.vpns.is_empty()).then(|| ipsec.clone()));
+    let mut got = rest.get_many(paths).await;
+
     // 3. Resources.
-    match rest.get("/api/v2/monitor/system/resource/usage?interval=1-min&scope=global").await {
+    match got.take(&usage) {
         Ok(v) => {
             let r = results(&v);
             let cur = |k: &str| r.get(k).and_then(|a| a.get(0)).and_then(|x| num(x, &["current"]));
@@ -159,13 +183,13 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
         Err(e) => warnings.push(format!("Resource usage: {e}")),
     }
 
-    if let Ok(v) = rest.get("/api/v2/monitor/web-ui/state").await {
+    if let Ok(v) = got.take(&state) {
         live.uptime_s = uptime(results(&v));
     }
 
     // 4. HA peers.
     if snap.ha.is_some() {
-        match rest.get("/api/v2/monitor/system/ha-peer").await {
+        match got.take(&peers) {
             Ok(v) => {
                 for p in arr(results(&v)) {
                     live.ha_peers.push(HaPeer {
@@ -183,7 +207,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     }
 
     // 5. Interfaces.
-    match rest.get("/api/v2/monitor/system/interface?include_vlan=true&include_aggregate=true").await {
+    match got.take(&interfaces) {
         Ok(v) => {
             for i in arr(results(&v)) {
                 let Some(name) = text(&i, &["name", "id"]) else { continue };
@@ -207,9 +231,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
 
     // 6. Policy hit counts.
     // Policy ids repeat between VDOMs, so ask for all of them and match both.
-    let multi = snap.system.vdom_mode;
-    let all = if multi { "?vdom=*" } else { "" };
-    match rest.get(&format!("/api/v2/monitor/firewall/policy{all}")).await {
+    match got.take(&policies) {
         Ok(v) => {
             for (vdom, r) in per_vdom(&v) {
                 for p in arr(r) {
@@ -226,7 +248,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     }
 
     // 7. FortiSwitches.
-    match rest.get(&format!("/api/v2/monitor/switch-controller/managed-switch/status{all}")).await {
+    match got.take(&switches) {
         Ok(v) => {
             for w in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                 let id = text(&w, &["switch-id", "name", "serial"]).unwrap_or_default();
@@ -299,7 +321,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
     }
 
     // 8. FortiAPs.
-    match rest.get(&format!("/api/v2/monitor/wifi/managed_ap{all}")).await {
+    match got.take(&aps) {
         Ok(v) => {
             for a in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                 let serial = text(&a, &["wtp_id", "serial"]).unwrap_or_default();
@@ -360,7 +382,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
 
     // 9. IPsec.
     if !snap.vpns.is_empty() {
-        match rest.get(&format!("/api/v2/monitor/vpn/ipsec{all}")).await {
+        match got.take(&ipsec) {
             Ok(v) => {
                 for t in per_vdom(&v).into_iter().flat_map(|(_, r)| arr(r)) {
                     let Some(name) = text(&t, &["name"]) else { continue };
@@ -376,7 +398,7 @@ pub async fn collect_live(rest: &RestClient, ssh: Option<&SshSession>, label: &s
 
     live.errors = warnings.clone();
     snap.live = Some(live);
-    Ok(Collected { snapshot: snap, config, config_text, warnings })
+    Ok(Collected { snapshot: snap, config, config_text, config_over_ssh, warnings })
 }
 
 #[cfg(test)]

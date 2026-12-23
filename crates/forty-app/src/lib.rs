@@ -39,9 +39,10 @@ pub struct Core {
 
 impl Core {
     pub fn open(dir: &Path, root: RootSecret) -> forty_core::Result<Self> {
-        let audit = AuditLog::open(dir.join("audit.fcl"), root.audit_key())?;
         let revisions = RevisionStore::new(dir.join("revisions"), RootSecret::from_bytes(*root.as_bytes()));
+        let audit_key = root.audit_key();
         let vault = Vault::open(dir.join(VAULT_FILE), root)?;
+        let audit = AuditLog::open(dir.join("audit.fcl"), audit_key, vault.audit_head())?;
         Ok(Self { vault, guard: Guard::new(), audit, revisions })
     }
 }
@@ -85,7 +86,15 @@ impl App {
 pub(crate) fn with_core<T>(app: &App, f: impl FnOnce(&mut Core) -> forty_core::Result<T>) -> CmdResult<T> {
     let mut guard = app.core.lock().map_err(|_| "internal lock poisoned".to_string())?;
     match guard.as_mut() {
-        Some(core) => f(core).map_err(|e| e.to_string()),
+        Some(core) => {
+            let out = f(core);
+            // The log may be ahead of what the vault remembers, so a failure
+            // here is caught up by the next entry.
+            if let Some(head) = core.audit.head().filter(|h| core.vault.audit_head() != Some(h)) {
+                let _ = core.vault.set_audit_head(head);
+            }
+            out.map_err(|e| e.to_string())
+        }
         None => {
             let why = app.closed_reason.lock().unwrap().clone();
             Err(if why.is_empty() { "the vault is not open".into() } else { why })

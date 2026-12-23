@@ -4,7 +4,7 @@
 //! copied out, the lock is released, and results are stored afterwards.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use forty_core::audit::{AuditEvent, NewEntry};
 use forty_core::fortios::analysis::{analyze, Report};
@@ -12,7 +12,8 @@ use forty_core::fortios::config::parse;
 use forty_core::fortios::diff;
 use forty_core::fortios::version::FosVersion;
 use forty_core::fortios::model::Snapshot;
-use forty_core::guard::{classify_cli, touches_admins, CliClass, WriteAction};
+use forty_core::guard::{classify_cli, touches_admins, CliClass, Purpose, StagedWrite, WriteAction};
+use forty_core::redact::redact;
 use forty_core::vault::{Device, DeviceInput, Secret};
 use forty_net::collect::collect_live;
 use forty_net::health::{self, HealthReport};
@@ -28,7 +29,7 @@ use zeroize::Zeroizing;
 use crate::{with_core, App, CmdResult};
 
 pub struct Stored {
-    pub snapshot: Snapshot,
+    pub snapshot: Arc<Snapshot>,
     pub report: Report,
     pub device_id: Option<Uuid>,
 }
@@ -125,7 +126,7 @@ pub fn config_import_bytes(app: &App, bytes: &[u8], label: &str) -> CmdResult<St
     let snapshot = Snapshot::from_config(&doc, label);
     let report = analyze(Some(&doc), &snapshot);
     let id = format!("file-{}", Uuid::new_v4());
-    app.snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot, report, device_id: None });
+    app.snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot: Arc::new(snapshot), report, device_id: None });
     Ok(id)
 }
 
@@ -212,6 +213,22 @@ async fn ssh_collect(dev: &Device, label: &str, say: &forty_net::Progress) -> Re
     }
 }
 
+/// The configuration over SSH, for when the API does not give it.
+async fn config_over_ssh(dev: &Device, say: &forty_net::Progress) -> Result<Option<String>, NetError> {
+    say(format!("SSH: connecting to {}:{} for the configuration", dev.host, dev.ssh_port));
+    let mut s = match ssh_for(dev).await {
+        None => return Ok(None),
+        Some(r) => r?,
+    };
+    s.set_progress(say.clone());
+    let out = s.read("show full-configuration").await;
+    s.close().await;
+    match out? {
+        t if t.contains("config system") => Ok(Some(t)),
+        t => Err(NetError::Other(format!("no configuration returned: {}", t.chars().take(200).collect::<String>()))),
+    }
+}
+
 /// Parse `get system status` for the SSH-only path.
 fn apply_system_status(snap: &mut Snapshot, text: &str) {
     for l in text.lines() {
@@ -255,34 +272,13 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
 
     let (mut snapshot, doc, config_text, mut warnings, source) = if let Some(rest) = &rest {
         // SSH is only opened if the API cannot provide the config.
-        match collect_live(rest, None, &label, say_ref).await {
-            Ok(c) if c.config.is_none() => {
-                let mut c = c;
-                say(format!("SSH: connecting to {}:{} for the configuration", dev.host, dev.ssh_port));
-                if let Some(ssh) = ssh_for(&dev).await {
-                    match ssh {
-                        Ok(mut s) => {
-                            s.set_progress(say.clone());
-                            let w = c.warnings.clone();
-                            c = match collect_live(rest, Some(&s), &label, say_ref).await {
-                                Ok(c) => c,
-                                Err(e) => return Ok(outcome_from(e, "https")),
-                            };
-                            c.warnings.retain(|x| !w.contains(x));
-                            if c.config.is_some() {
-                                c.warnings.retain(|x| !x.starts_with("Config backup over the API"));
-                            }
-                            s.close().await;
-                        }
-                        Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Ok(outcome_from(e, "ssh")),
-                        Err(e) => c.warnings.push(format!("SSH: {e}")),
-                    }
-                }
-                let src = if c.config.is_some() { "ssh" } else { "rest" };
+        match collect_live(rest, || config_over_ssh(&dev, &say), &label, say_ref).await {
+            Ok(c) => {
+                let src = if c.config_over_ssh { "ssh" } else { "rest" };
                 (c.snapshot, c.config, c.config_text, c.warnings, src)
             }
-            Ok(c) => (c.snapshot, c.config, c.config_text, c.warnings, "rest"),
             Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) => return Ok(outcome_from(e, "https")),
+            Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Ok(outcome_from(e, "ssh")),
             Err(e) => {
                 // REST unreachable (wrong port, profile, trusted hosts …): use SSH.
                 let rest_err = e.to_string();
@@ -352,7 +348,11 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
     say("Analysing the configuration".into());
     let report = analyze(doc.as_ref(), &snapshot);
     let id = device_id.to_string();
-    app.snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot, report, device_id: Some(device_id) });
+    // Only while the vault is open: locking it clears what was collected.
+    with_core(app, |_| {
+        app.snaps.0.lock().unwrap().insert(id.clone(), Stored { snapshot: Arc::new(snapshot), report, device_id: Some(device_id) });
+        Ok(())
+    })?;
     say("Done".into());
     Ok(CollectOutcome::Ok { snapshot_id: id, warnings })
 }
@@ -409,10 +409,10 @@ pub enum SessionsOutcome {
 
 pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -> CmdResult<SessionsOutcome> {
     let (dev, _) = device_copy(app, device_id)?;
-    let snap = || app.snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone());
+    let snap = || snapshot_of(app, device_id);
     let rest_err = match rest_for(&dev) {
         Some(Ok(rest)) => match sessions::fetch(&rest, &filter).await {
-            Ok((list, total)) => return Ok(SessionsOutcome::Ok { report: sessions::analyse(list, total, snap().as_ref()) }),
+            Ok((list, total)) => return Ok(SessionsOutcome::Ok { report: sessions::analyse(list, total, snap().as_deref()) }),
             Err(e @ NetError::NotFound { .. }) => Some(e.to_string()),
             Err(e) => return Ok(trust_or_fail(e, "https")),
         },
@@ -427,7 +427,7 @@ pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -
             match out {
                 Ok(t) => {
                     let list = sessions::parse_session_list(&t, &filter);
-                    Ok(SessionsOutcome::Ok { report: sessions::analyse(list, None, snap().as_ref()) })
+                    Ok(SessionsOutcome::Ok { report: sessions::analyse(list, None, snap().as_deref()) })
                 }
                 Err(e) => Ok(SessionsOutcome::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
             }
@@ -448,6 +448,9 @@ fn trust_or_fail(e: NetError, channel: &str) -> SessionsOutcome {
     }
 }
 
+/// Longest time a typed read-only command may run.
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Run a read-only CLI command over SSH (troubleshooting).
 pub async fn cli_read(app: &App, device_id: Uuid, command: String) -> CmdResult<CollectOutcomeText> {
     if let CliClass::Write(why) = classify_cli(&command) {
@@ -466,10 +469,10 @@ pub async fn cli_read(app: &App, device_id: Uuid, command: String) -> CmdResult<
         }
         Some(Ok(s)) => s,
     };
-    let r = s.read(&command).await;
+    let r = s.read_for(&command, READ_LIMIT).await;
     s.close().await;
     Ok(match r {
-        Ok(output) => CollectOutcomeText::Ok { output },
+        Ok(output) => CollectOutcomeText::Ok { output: redact(&output) },
         Err(e) => CollectOutcomeText::Failed { message: e.to_string() },
     })
 }
@@ -511,66 +514,80 @@ fn cut(s: &str) -> String {
     s.chars().take(2000).collect()
 }
 
+/// Release a confirmed write from the guard, with the device record to send it
+/// with. Refused when the device is no longer the one the pop-up showed, for
+/// example because its address was edited while the pop-up was open.
+fn release(app: &App, id: Uuid, digest: &str, purpose: Purpose) -> CmdResult<(StagedWrite, Device)> {
+    with_core(app, |c| {
+        let res = c.guard.confirm_purpose(id, digest, purpose).and_then(|s| {
+            if c.vault.target(s.target.device_id)? != s.target {
+                return Err(forty_core::Error::ReadOnly("nothing was sent: the FortiGate's address, port, username or name changed after the pop-up opened. Open it again to see where it goes now".into()));
+            }
+            let d = c.vault.device(s.target.device_id)?.clone();
+            Ok((s, d))
+        });
+        match res {
+            Ok((s, d)) => {
+                c.audit.append(NewEntry { rendered: Some(s.rendered.clone()), detail: "confirmed by user in pop-up".into(), ..entry(AuditEvent::Confirmed, &s) })?;
+                Ok((s, d))
+            }
+            Err(e) => {
+                c.audit.append(NewEntry { event: Some(AuditEvent::Rejected), staged_id: Some(id), digest: Some(digest.into()), detail: e.to_string(), ..Default::default() })?;
+                Err(e)
+            }
+        }
+    })
+}
+
+/// An audit entry about a staged write.
+fn entry(event: AuditEvent, s: &StagedWrite) -> NewEntry {
+    NewEntry {
+        event: Some(event),
+        device_id: Some(s.target.device_id),
+        device_label: Some(s.target.label.clone()),
+        staged_id: Some(s.id),
+        digest: Some(s.digest.clone()),
+        ..Default::default()
+    }
+}
+
+/// Log what became of a write. The write itself is done, so a log that can't
+/// be written (the vault was locked meanwhile) is a note, not a failure.
+fn log_result(app: &App, event: AuditEvent, s: &StagedWrite, detail: String) -> String {
+    match with_core(app, |c| c.audit.append(NewEntry { detail, ..entry(event, s) })) {
+        Ok(_) => String::new(),
+        Err(e) => format!(" The result could not be written to the audit log: {e}."),
+    }
+}
+
 /// Write mode confirmation: release from the guard, send, log the result.
 pub async fn confirm_and_send(app: &App, id: Uuid, digest: String) -> CmdResult<crate::commands::SendOutcome> {
     // 1. Release (under the lock), copy device, log Confirmed.
-    let (staged, dev) = with_core(app, |c| {
-        let s = match c.guard.confirm(id, &digest) {
-            Ok(s) => s,
-            Err(e) => {
-                c.audit.append(NewEntry {
-                    event: Some(AuditEvent::Rejected),
-                    staged_id: Some(id),
-                    digest: Some(digest.clone()),
-                    detail: e.to_string(),
-                    ..Default::default()
-                })?;
-                return Err(e);
-            }
-        };
-        c.audit.append(NewEntry {
-            event: Some(AuditEvent::Confirmed),
-            device_id: Some(s.target.device_id),
-            device_label: Some(s.target.label.clone()),
-            staged_id: Some(s.id),
-            rendered: Some(s.rendered.clone()),
-            digest: Some(s.digest.clone()),
-            detail: "confirmed by user in pop-up".into(),
-        })?;
-        let d = c.vault.device(s.target.device_id)?.clone();
-        Ok((s, d))
-    })?;
+    let (staged, dev) = release(app, id, &digest, Purpose::Write)?;
 
     // 2. Send without holding the lock.
     let result = execute_write(&dev, &staged.action).await;
 
     // 3. Log the outcome.
     let (event, detail, sent, output, stopped) = match result {
-        Ok(r) => match r.stopped {
-            Some(why) => (AuditEvent::Failed, format!("stopped before the end: {why}; response: {}", cut(&r.output)), true, r.output, Some(why)),
-            None => (AuditEvent::Sent, format!("sent; response: {}", cut(&r.output)), true, r.output, None),
-        },
-        Err(e) => (AuditEvent::Failed, format!("send failed: {e}"), false, e, None),
+        Ok(r) => {
+            let output = redact(&r.output);
+            match r.stopped.map(|w| redact(&w)) {
+                Some(why) => (AuditEvent::Failed, format!("stopped before the end: {why}; response: {}", cut(&output)), true, output, Some(why)),
+                None => (AuditEvent::Sent, format!("sent; response: {}", cut(&output)), true, output, None),
+            }
+        }
+        Err(e) => (AuditEvent::Failed, format!("send failed: {e}"), false, redact(&e), None),
     };
-    with_core(app, |c| {
-        c.audit.append(NewEntry {
-            event: Some(event),
-            device_id: Some(staged.target.device_id),
-            device_label: Some(staged.target.label.clone()),
-            staged_id: Some(staged.id),
-            rendered: None,
-            digest: Some(staged.digest.clone()),
-            detail,
-        })
-    })?;
-    let errors = if sent && matches!(staged.action, WriteAction::Cli { .. }) { forty_net::ssh::detect_errors(&output) } else { vec![] };
-    let mut errors: Vec<String> = errors;
-    let message = match (sent, &stopped, errors.is_empty()) {
+    let note = log_result(app, event, &staged, detail);
+    let mut errors = if sent && matches!(staged.action, WriteAction::Cli { .. }) { forty_net::ssh::detect_errors(&output) } else { vec![] };
+    let mut message = match (sent, &stopped, errors.is_empty()) {
         (true, Some(why), _) => format!("Stopped: {why}. The lines after it were not sent. Objects finished with `next` or `end` before it are applied; the one being edited is not."),
         (true, None, true) => "Sent. FortiOS reported no errors.".to_string(),
         (true, None, false) => format!("Sent. FortiOS reported {} message(s), for example because something to delete was already gone.", errors.len()),
         (false, ..) => output.clone(),
     };
+    message.push_str(&note);
     if let (Some(why), true) = (stopped, errors.is_empty()) {
         errors.push(why);
     }
@@ -610,7 +627,7 @@ pub async fn clients_fetch(app: &App, device_id: Uuid) -> CmdResult<Fetched<fort
     let mut rep = forty_net::clients::ClientsReport::default();
     match rest_for(&dev) {
         Some(Ok(rest)) => {
-            rep = forty_net::clients::fetch(&rest).await;
+            rep = forty_net::clients::fetch(&rest, snapshot_of(app, device_id).is_some_and(|s| s.system.vdom_mode)).await;
             // If every source failed on identity, surface the trust prompt.
             if rep.clients.is_empty() && !rep.errors.is_empty() {
                 if let Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) = rest.get("/api/v2/monitor/system/status").await {
@@ -658,7 +675,7 @@ pub async fn logs_fetch(app: &App, device_id: Uuid, query: forty_net::logs::LogQ
 
 pub async fn lldp_check(app: &App, device_id: Uuid) -> CmdResult<Fetched<forty_net::lldp::LldpReport>> {
     let (dev, _) = device_copy(app, device_id)?;
-    let snap = match app.snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone()) {
+    let snap = match snapshot_of(app, device_id) {
         Some(s) => s,
         None => return Ok(Fetched::Failed { message: "Collect the FortiGate first so the switches are known.".into() }),
     };
@@ -735,8 +752,8 @@ fn setup_may_fail(line: &str) -> bool {
 }
 
 /// Stage the API-user setup for a device that is reachable over SSH.
-pub fn api_setup_stage(app: &App, device_id: Uuid) -> CmdResult<forty_core::guard::StagedWrite> {
-    let snap = app.snaps.0.lock().unwrap().get(&device_id.to_string()).map(|s| s.snapshot.clone());
+pub fn api_setup_stage(app: &App, device_id: Uuid) -> CmdResult<StagedWrite> {
+    let snap = snapshot_of(app, device_id);
     with_core(app, |c| {
         let d = c.vault.device(device_id)?;
         if d.credentials.ssh_username.is_none() || (d.credentials.ssh_password.is_none() && d.credentials.ssh_private_key.is_none()) {
@@ -746,14 +763,7 @@ pub fn api_setup_stage(app: &App, device_id: Uuid) -> CmdResult<forty_core::guar
             Some(s) if s.system.vdom_mode => (true, s.system.vdoms.clone()),
             _ => (false, vec![d.vdom.clone().unwrap_or_else(|| "root".into())]),
         };
-        let target = forty_core::guard::Target {
-            device_id,
-            label: c.vault.device_label(device_id)?,
-            host: d.host.clone(),
-            api_port: d.api_port,
-            ssh_port: d.ssh_port,
-            ssh_username: d.credentials.ssh_username.clone(),
-        };
+        let target = c.vault.target(device_id)?;
         let version = snap.as_ref().and_then(|s| s.system.version.as_deref()).and_then(FosVersion::find);
         let action = WriteAction::Cli { lines: api_setup_lines(vdom_mode, &vdoms, version), hold_secs: 0 };
         // Does the API user already exist (from an earlier attempt or by hand)?
@@ -796,20 +806,7 @@ pub struct ApiSetupOutcome {
 /// Run the staged API-user setup, store the generated key in the vault and
 /// never return it to the UI.
 pub async fn api_setup_confirm(app: &App, id: Uuid, digest: String) -> CmdResult<ApiSetupOutcome> {
-    let (staged, dev) = with_core(app, |c| {
-        let s = c.guard.confirm_purpose(id, &digest, forty_core::guard::Purpose::ApiUserSetup)?;
-        c.audit.append(NewEntry {
-            event: Some(AuditEvent::Confirmed),
-            device_id: Some(s.target.device_id),
-            device_label: Some(s.target.label.clone()),
-            staged_id: Some(s.id),
-            rendered: Some(s.rendered.clone()),
-            digest: Some(s.digest.clone()),
-            detail: "API user setup confirmed by user in pop-up".into(),
-        })?;
-        let d = c.vault.device(s.target.device_id)?.clone();
-        Ok((s, d))
-    })?;
+    let (staged, dev) = release(app, id, &digest, Purpose::ApiUserSetup)?;
     let raw = match (&staged.action, ssh_for(&dev).await) {
         (WriteAction::Cli { lines, .. }, Some(Ok(s))) => {
             let pw = admin_password(&dev);
@@ -824,35 +821,30 @@ pub async fn api_setup_confirm(app: &App, id: Uuid, digest: String) -> CmdResult
         Err(e) => (false, e.clone(), e),
         Ok(ScriptRun { output: out, stopped }) => match forty_net::ssh::parse_api_key(&out) {
             Some(key) => {
-                let redacted = out.replace(&key, "<API key stored in the vault>");
-                let key = forty_core::vault::Secret::new(key);
-                let port = app.snaps.0.lock().unwrap().get(&dev.id.to_string()).map(|s| s.snapshot.system.admin_https_port).filter(|p| *p != 0);
-                with_core(app, |c| {
+                let redacted = redact(&out.replace(&key, "<API key stored in the vault>"));
+                let key = Secret::new(key);
+                let port = snapshot_of(app, dev.id).map(|s| s.system.admin_https_port).filter(|p| *p != 0);
+                let stored = with_core(app, |c| {
                     c.vault.set_api_token(dev.id, key)?;
                     match port {
                         Some(p) if p != dev.api_port => c.vault.set_api_port(dev.id, p),
                         _ => Ok(()),
                     }
-                })?;
-                (true, format!("API user \"{API_USER}\" created and its key stored encrypted. Connecting over HTTPS now."), redacted)
+                });
+                match stored {
+                    Ok(()) => (true, format!("API user \"{API_USER}\" created and its key stored encrypted. Connecting over HTTPS now."), redacted),
+                    Err(e) => (false, format!("The API user \"{API_USER}\" was created, but its key could not be stored ({e}). Run the setup again to get a new key."), redacted),
+                }
             }
             None => {
                 let errs = forty_net::ssh::detect_errors(&out);
-                (false, stopped.unwrap_or_else(|| if errs.is_empty() { "FortiOS did not print a new API key.".into() } else { errs.join("; ") }), out)
+                (false, redact(&stopped.unwrap_or_else(|| if errs.is_empty() { "FortiOS did not print a new API key.".into() } else { errs.join("; ") })), redact(&out))
             }
         },
     };
-    with_core(app, |c| {
-        c.audit.append(NewEntry {
-            event: Some(if ok { AuditEvent::Sent } else { AuditEvent::Failed }),
-            device_id: Some(dev.id),
-            device_label: Some(staged.target.label.clone()),
-            staged_id: Some(staged.id),
-            rendered: None,
-            digest: Some(staged.digest.clone()),
-            detail: format!("API user setup: {message}; output: {}", output.chars().take(2000).collect::<String>()),
-        })
-    })?;
+    let event = if ok { AuditEvent::Sent } else { AuditEvent::Failed };
+    let note = log_result(app, event, &staged, format!("API user setup: {message}; output: {}", cut(&output)));
+    let message = message + &note;
     Ok(ApiSetupOutcome { ok, message, output })
 }
 
@@ -870,16 +862,9 @@ pub fn revision_diff(app: &App, device_id: Uuid, from: Uuid, to: Uuid) -> CmdRes
     Ok(diff::diff_docs(&a, &b))
 }
 
-/// The configuration text of a revision, with encrypted secrets masked.
+/// The configuration text of a revision, with secrets masked.
 pub fn revision_text(app: &App, device_id: Uuid, id: Uuid) -> CmdResult<String> {
-    let t = with_core(app, |c| c.revisions.get(device_id, id))?;
-    Ok(t.lines()
-        .map(|l| match l.find(" ENC ") {
-            Some(i) => format!("{} ENC ********", &l[..i]),
-            None => l.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
+    with_core(app, |c| c.revisions.get(device_id, id)).map(|t| redact(&t))
 }
 
 // ----- Connection test -------------------------------------------------------
@@ -1073,7 +1058,7 @@ pub async fn quick_connect(app: &App, input: QuickInput) -> CmdResult<Uuid> {
 
 // ----- Path check and health ----------------------------------------------------
 
-fn snapshot_of(app: &App, id: Uuid) -> Option<Snapshot> {
+fn snapshot_of(app: &App, id: Uuid) -> Option<Arc<Snapshot>> {
     app.snaps.0.lock().unwrap().get(&id.to_string()).map(|s| s.snapshot.clone())
 }
 
@@ -1095,7 +1080,7 @@ pub async fn path_check(app: &App, device_id: Uuid, mut query: PathQuery) -> Cmd
     let mut first: Option<PathReport> = None;
     let mut rest_err = None;
     match rest_for(&dev) {
-        Some(Ok(r)) => match pathcheck::over_rest(&r, &q, snap.as_ref()).await {
+        Some(Ok(r)) => match pathcheck::over_rest(&r, &q, snap.as_deref()).await {
             Ok(rep) if rep.verdict != "unknown" => return Ok(Fetched::Ok { data: rep }),
             Ok(rep) => first = Some(rep),
             Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) => return Ok(fetched_err(e, "https")),
@@ -1107,7 +1092,7 @@ pub async fn path_check(app: &App, device_id: Uuid, mut query: PathQuery) -> Cmd
     // The CLI lookup is the second opinion when the API gives no clear answer.
     match ssh_for(&dev).await {
         Some(Ok(s)) => {
-            let r = pathcheck::over_ssh(&s, &q, snap.as_ref()).await;
+            let r = pathcheck::over_ssh(&s, &q, snap.as_deref()).await;
             s.close().await;
             match (r, first) {
                 (Ok(rep), _) => Ok(Fetched::Ok { data: rep }),
@@ -1178,5 +1163,47 @@ mod tests {
         }
         assert!(setup_may_fail("        set wanoptgrp read") && setup_may_fail("        set cli-get enable"));
         assert!(!setup_may_fail("        set accprofile \"fortycollect_ro\"") && !setup_may_fail("    next"));
+    }
+
+    /// Editing the FortiGate while the pop-up is open must stop the write.
+    #[tokio::test]
+    async fn a_changed_target_is_never_sent_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::open(dir.path(), forty_core::crypto::RootSecret::generate());
+        let app = App::new(core, "test", "desktop", std::sync::Arc::new(|_, _| {}));
+        let input = |host: &str, port: u16, user: &str| DeviceInput {
+            name: "fw".into(),
+            host: host.into(),
+            // Nothing listens on this port, so an allowed write fails to connect.
+            ssh_port: Some(port),
+            ssh_username: Some(user.into()),
+            ssh_password: Some(Secret::new("pw")),
+            ..Default::default()
+        };
+        let id = with_core(&app, |c| c.vault.quick_add("Acme", "HQ", input("127.0.0.1", 1, "admin"))).unwrap();
+        crate::commands::guard_arm(&app, 5).unwrap();
+        let stage = || crate::commands::write_stage(&app, id, WriteAction::Cli { lines: vec!["config system global".into()], hold_secs: 0 }, String::new()).unwrap();
+        for changed in [input("127.0.0.2", 1, "admin"), input("127.0.0.1", 2, "admin"), input("127.0.0.1", 1, "other")] {
+            let s = stage();
+            crate::commands::device_update(&app, id, changed).unwrap();
+            let e = confirm_and_send(&app, s.id, s.digest).await.err().expect("refused");
+            assert!(e.contains("nothing was sent"), "{e}");
+            crate::commands::device_update(&app, id, input("127.0.0.1", 1, "admin")).unwrap();
+        }
+        // Same for the API user setup, and the learned HTTPS port counts too.
+        let s = api_setup_stage(&app, id).unwrap();
+        with_core(&app, |c| c.vault.set_api_port(id, 8443)).unwrap();
+        assert!(api_setup_confirm(&app, s.id, s.digest).await.is_err());
+        // Unchanged: it is released and tried.
+        let s = stage();
+        let out = confirm_and_send(&app, s.id, s.digest).await.unwrap();
+        assert!(!out.sent, "{}", out.message);
+        let log = crate::commands::audit_read(&app).unwrap();
+        assert_eq!(log.entries.iter().filter(|e| e.event == AuditEvent::Rejected).count(), 4);
+        assert_eq!(log.entries.iter().filter(|e| e.event == AuditEvent::Confirmed).count(), 1);
+        assert!(log.intact, "{:?}", log.problems);
+        // The vault remembers the newest entry.
+        let (known, newest) = with_core(&app, |c| Ok((c.vault.audit_head().cloned(), c.audit.head()))).unwrap();
+        assert!(known.is_some() && known == newest);
     }
 }

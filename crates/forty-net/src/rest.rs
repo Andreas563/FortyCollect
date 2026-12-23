@@ -10,10 +10,11 @@
 //! post-quantum key exchange X25519MLKEM768 first; FortiOS picks it if the
 //! firmware supports it, otherwise a classical group.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use forty_core::guard::{api_is_read, HttpMethod};
+use forty_core::guard::{api_is_read, body_text, HttpMethod};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -85,6 +86,8 @@ impl ServerCertVerifier for PinVerifier {
 pub fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'_') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
+
+const MAX_BODY: usize = 128 * 1024 * 1024;
 
 pub struct RestClient {
     base: String,
@@ -168,7 +171,7 @@ impl RestClient {
         if st.is_redirection() {
             return Err(NetError::Other(format!("{} answered with a redirect ({}). This port is probably not the HTTPS admin port.", path.split('?').next().unwrap_or(path), st.as_u16())));
         }
-        let body = resp.text().await.unwrap_or_default();
+        let body = Self::text(resp).await.unwrap_or_default();
         Err(match st.as_u16() {
             401 => NetError::Auth("the API token was rejected".into()),
             403 => NetError::Auth(
@@ -177,6 +180,18 @@ impl RestClient {
             404 => NetError::NotFound { path: path.split('?').next().unwrap_or(path).to_string() },
             _ => NetError::Http { status: st.as_u16(), body: body.chars().take(400).collect() },
         })
+    }
+
+    /// The body as text, up to a size no FortiGate answer reaches.
+    async fn text(mut resp: reqwest::Response) -> Result<String, NetError> {
+        let mut out = Vec::new();
+        while let Some(c) = resp.chunk().await.map_err(|e| NetError::Other(e.to_string()))? {
+            if out.len() + c.len() > MAX_BODY {
+                return Err(NetError::Other("the answer is too large".into()));
+            }
+            out.extend_from_slice(&c);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Read-only GET. Refuses anything the guard would not call a read.
@@ -191,8 +206,19 @@ impl RestClient {
             .send()
             .await
             .map_err(|e| self.map_send_err(e))?;
-        let resp = Self::check(resp, path).await?;
-        resp.json().await.map_err(|e| NetError::Other(format!("bad JSON from {path}: {e}")))
+        let body = Self::text(Self::check(resp, path).await?).await?;
+        serde_json::from_str(&body).map_err(|e| NetError::Other(format!("bad JSON from {path}: {e}")))
+    }
+
+    /// Several reads, a few at a time so that small models keep up. The answers
+    /// are kept by path.
+    pub async fn get_many(&self, paths: Vec<String>) -> Answers {
+        use futures::StreamExt;
+        let reads = paths.into_iter().map(|p| async move {
+            let r = self.get(&p).await;
+            (p, r)
+        });
+        Answers(futures::stream::iter(reads).buffer_unordered(4).collect().await)
     }
 
     pub async fn get_text(&self, path: &str) -> Result<String, NetError> {
@@ -206,8 +232,7 @@ impl RestClient {
             .send()
             .await
             .map_err(|e| self.map_send_err(e))?;
-        let resp = Self::check(resp, path).await?;
-        resp.text().await.map_err(|e| NetError::Other(e.to_string()))
+        Self::text(Self::check(resp, path).await?).await
     }
 
     /// Download the configuration backup. FortiOS 7.6 and later only accept
@@ -223,8 +248,7 @@ impl RestClient {
                 .send()
                 .await
                 .map_err(|e| self.map_send_err(e))?;
-            let resp = Self::check(resp, PATH).await?;
-            resp.text().await.map_err(|e| NetError::Other(e.to_string()))
+            Self::text(Self::check(resp, PATH).await?).await
         };
         if post_first {
             return match try_post().await {
@@ -249,12 +273,50 @@ impl RestClient {
         };
         // The rendered text shown to the user has the exact path, so the VDOM
         // must not be appended silently here.
-        let mut req = self.http.request(m, format!("{}{}", self.base, path)).bearer_auth(self.token.as_str());
+        let url = exact_url(&self.base, path)?;
+        let mut req = self.http.request(m, url).bearer_auth(self.token.as_str());
         if let Some(b) = body {
-            req = req.json(b);
+            req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body_text(b));
         }
         let resp = req.send().await.map_err(|e| self.map_send_err(e))?;
         let resp = Self::check(resp, path).await?;
-        Ok(resp.json().await.unwrap_or(Value::Null))
+        Ok(serde_json::from_str(&Self::text(resp).await.unwrap_or_default()).unwrap_or(Value::Null))
+    }
+}
+
+pub struct Answers(HashMap<String, Result<Value, NetError>>);
+
+impl Answers {
+    /// The answer for a path that was asked for with [`RestClient::get_many`].
+    pub fn take(&mut self, path: &str) -> Result<Value, NetError> {
+        self.0.remove(path).unwrap_or_else(|| Err(NetError::Other(format!("{path} was not read"))))
+    }
+}
+
+/// Parse a write's URL and refuse it if the HTTP client would send another
+/// path or query than the one the user confirmed.
+fn exact_url(base: &str, path: &str) -> Result<reqwest::Url, NetError> {
+    let url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| NetError::Other(format!("bad URL: {e}")))?;
+    let sent = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    if sent != path || url.fragment().is_some() {
+        return Err(NetError::Other("not sent: the address would differ from the one shown".into()));
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_url;
+
+    #[test]
+    fn a_write_goes_to_the_shown_path_only() {
+        let b = "https://10.0.0.1:443";
+        assert!(exact_url(b, "/api/v2/cmdb/firewall/address/a%20b?vdom=root").is_ok());
+        for p in ["/api/v2/cmdb/../x", "/api/v2/cmdb/%2e%2e/x", "/api/v2/cmdb/x#y", "/api/v2/cmdb/a b", "/api/v2/cmdb/x?a='b'"] {
+            assert!(exact_url(b, p).is_err(), "{p}");
+        }
     }
 }

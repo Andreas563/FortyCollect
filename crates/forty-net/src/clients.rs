@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::collect::{num, text};
+use crate::collect::{num, per_vdom, text};
 use crate::rest::RestClient;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -49,7 +49,7 @@ pub fn norm_mac(m: &str) -> Option<String> {
 }
 
 fn rows(v: &Value) -> Vec<Value> {
-    match v.get("results").unwrap_or(v) {
+    match v {
         Value::Array(a) => a.clone(),
         _ => vec![],
     }
@@ -140,7 +140,8 @@ pub fn merge(device_query: &[Value], wifi: &[Value], detected: &[Value], dhcp: &
     m.into_values().collect()
 }
 
-pub async fn fetch(rest: &RestClient) -> ClientsReport {
+/// With `multi_vdom` every VDOM is read, not only the one of the API user.
+pub async fn fetch(rest: &RestClient, multi_vdom: bool) -> ClientsReport {
     let paths = [
         "/api/v2/monitor/user/device/query",
         "/api/v2/monitor/wifi/client",
@@ -148,14 +149,15 @@ pub async fn fetch(rest: &RestClient) -> ClientsReport {
         "/api/v2/monitor/system/dhcp",
         "/api/v2/monitor/network/arp",
     ];
-    let res = futures::future::join_all(paths.iter().map(|p| rest.get(p))).await;
+    let all = if multi_vdom { "?vdom=*" } else { "" };
+    let mut got = rest.get_many(paths.iter().map(|p| format!("{p}{all}")).collect()).await;
     let mut lists: Vec<Vec<Value>> = Vec::new();
     let mut errors = Vec::new();
-    for (p, r) in paths.iter().zip(res) {
-        match r {
+    for p in paths {
+        match got.take(&format!("{p}{all}")) {
             Ok(v) => {
                 // DHCP returns results per interface or a flat list.
-                let mut l = rows(&v);
+                let mut l: Vec<Value> = per_vdom(&v).into_iter().flat_map(|(_, r)| rows(r)).collect();
                 if l.iter().all(|x| x.get("list").is_some()) && !l.is_empty() {
                     l = l.iter().flat_map(|x| rows(&x["list"])).collect();
                 }

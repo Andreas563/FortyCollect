@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "forty-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "forty-core",
  "forty-net",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "forty-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "forty-net"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "forty-core",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "forty-server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "forty-app",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "fortycollect"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "forty-app",
  "forty-core",

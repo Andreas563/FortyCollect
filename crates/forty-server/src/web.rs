@@ -261,7 +261,11 @@ struct Change {
     next: Secret,
 }
 
-async fn change_passphrase(Ext(st): Ext<Shared>, Json(c): Json<Change>) -> Response {
+async fn change_passphrase(Ext(st): Ext<Shared>, h: HeaderMap, Json(c): Json<Change>) -> Response {
+    // Not a guess at the current passphrase, so it is not counted as one.
+    if c.next.expose().chars().count() < forty_core::passphrase::MIN_PASSPHRASE {
+        return fail(StatusCode::BAD_REQUEST, format!("the new passphrase must be at least {} characters", forty_core::passphrase::MIN_PASSPHRASE));
+    }
     let _one = st.unlocking.lock().await;
     if let Some(s) = st.throttle.wait() {
         return fail(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong passphrases. Try again in {s} seconds"));
@@ -270,6 +274,8 @@ async fn change_passphrase(Ext(st): Ext<Shared>, Json(c): Json<Change>) -> Respo
     match tokio::task::spawn_blocking(move || s.key.change(c.current.expose(), c.next.expose())).await {
         Ok(Ok(())) => {
             st.throttle.reset();
+            // Someone who knew the old passphrase may be signed in elsewhere.
+            st.sessions.keep_only(&token(&h).unwrap_or_default());
             Json(json!({ "ok": true })).into_response()
         }
         Ok(Err(e @ forty_core::Error::Invalid(_))) => {

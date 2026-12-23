@@ -15,6 +15,7 @@ pub mod pathcheck;
 pub mod rest;
 pub mod sessions;
 pub mod ssh;
+pub mod update;
 
 use serde::Serialize;
 use thiserror::Error;

@@ -26,6 +26,7 @@ import { Sessions } from "./components/Sessions";
 import { Topology } from "./components/Topology";
 import { Troubleshoot } from "./components/Troubleshoot";
 import { TrustProvider } from "./components/TrustDialog";
+import { UpdateBar, UpdateProvider } from "./components/Update";
 import { WifiFan } from "./components/WifiFan";
 import { isDesktop, onProgress, server } from "./transport";
 
@@ -252,6 +253,7 @@ function Shell() {
 
   return (
     <ChangesProvider mode={mode} onArm={onArmReq} onToast={setToast}>
+    <UpdateProvider>
     <div className={`app ${mode.mode === "write_armed" ? "app-armed" : ""}`}>
       <nav className="sidebar">
         <div className="brand">
@@ -365,6 +367,7 @@ function Shell() {
           <ChangesBar deviceLabel={deviceLabel} />
           <ModeBar mode={mode} onArm={() => setArming(true)} onDisarm={() => api.guardDisarm().then(setMode).catch((e) => setToast(errText(e)))} />
         </header>
+        <UpdateBar />
         {view === "fleet" && (
           <Fleet
             vault={data}
@@ -506,6 +509,7 @@ function Shell() {
         </div>
       )}
     </div>
+    </UpdateProvider>
     </ChangesProvider>
   );
 }

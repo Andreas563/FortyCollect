@@ -12,6 +12,10 @@ Portable zip
 The app is not code-signed yet. Windows SmartScreen may show "Windows protected your PC":
 click "More info", then "Run anyway".
 
+Updates
+  FortyCollect tells you when a new version is ready. Click "Update now".
+  Only updates signed with FortyCollect's key are installed.
+
 Where your data lives
   Encrypted vault and audit log: %APPDATA%\dk.fortycollect.app\
   Vault key: Windows Credential Manager (DPAPI), tied to your Windows account.

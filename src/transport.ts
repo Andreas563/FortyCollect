@@ -88,6 +88,32 @@ export async function configImport(): Promise<string | null> {
   return (await post(`/api/config-import?label=${encodeURIComponent(f.name)}`, f, "application/octet-stream")).json() as Promise<string>;
 }
 
+export interface UpdateStatus {
+  enabled: boolean;
+  kind: "setup" | "msi" | "portable" | "other";
+  auto: boolean;
+}
+export interface AvailableUpdate {
+  version: string;
+  notes: string;
+}
+
+/** One-click update, desktop app only. */
+export const updater = {
+  status: () => invoke<UpdateStatus>("update_status"),
+  setAuto: (on: boolean) => invoke<void>("update_set_auto", { on }),
+  check: () => invoke<AvailableUpdate | null>("update_check"),
+  /** The app closes and starts again when this succeeds. */
+  install: async (onPercent: (n: number) => void): Promise<void> => {
+    const off = await tauriListen<{ percent: number }>("update-progress", (e) => onPercent(e.payload.percent));
+    try {
+      await invoke<void>("update_install");
+    } finally {
+      off();
+    }
+  },
+};
+
 export interface ServerState {
   needs_setup: boolean;
   signed_in: boolean;

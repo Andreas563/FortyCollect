@@ -9,15 +9,23 @@ license.workspace = true
 name = "fortycollect_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Only for tests/update: takes the update address and key from the environment.
+# Never enable it in a build that people use.
+update-test = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 forty-core = { path = "../crates/forty-core" }
 forty-app = { path = "../crates/forty-app" }
+forty-net = { path = "../crates/forty-net" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -28,3 +36,6 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"

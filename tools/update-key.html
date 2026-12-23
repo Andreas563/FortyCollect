@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>FortyCollect update key</title>
+<style>
+  body { font: 16px/1.5 "Segoe UI", sans-serif; max-width: 640px; margin: 48px auto; padding: 0 20px; background: #15181d; color: #e6e9ee; }
+  h1 { font-size: 24px; }
+  li { margin: 0 0 20px; }
+  button { font: inherit; padding: 8px 16px; border-radius: 6px; border: 0; background: #2b5fd9; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  code { display: block; padding: 10px; margin-top: 8px; background: #232831; border-radius: 6px; overflow-wrap: anywhere; min-height: 24px; }
+  .muted { color: #a3adbb; }
+</style>
+<h1>FortyCollect update key</h1>
+<p class="muted">The key is made in this window. This page has no network access and saves nothing. Close it when you are done.</p>
+<ol>
+  <li><button id="make">Create the key</button></li>
+  <li><button id="priv" disabled>Copy the private key</button> <span id="s1"></span><br>
+    Paste it into GitHub as the secret <b>UPDATE_SIGNING_KEY</b>, and keep a copy in your password manager. Never send it to anyone, Claude included.</li>
+  <li><button id="pub" disabled>Copy the public key</button> <span id="s2"></span><br>
+    This one is not secret. Send it to Claude in the thread.<code id="out"></code></li>
+</ol>
+<p id="err" role="alert"></p>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  let pem = "";
+  $("make").onclick = async () => {
+    try {
+      const k = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      pem = "-----BEGIN PRIVATE KEY-----\n" + b64(await crypto.subtle.exportKey("pkcs8", k.privateKey)) + "\n-----END PRIVATE KEY-----\n";
+      $("out").textContent = b64(await crypto.subtle.exportKey("raw", k.publicKey));
+      $("make").disabled = true;
+      $("priv").disabled = $("pub").disabled = false;
+    } catch (e) {
+      $("err").textContent = "This browser cannot make the key. Open the file in an up-to-date Edge or Chrome. (" + e.message + ")";
+    }
+  };
+  $("priv").onclick = () => navigator.clipboard.writeText(pem).then(() => ($("s1").textContent = "Copied"), (e) => ($("err").textContent = e.message));
+  $("pub").onclick = () => navigator.clipboard.writeText($("out").textContent).then(() => ($("s2").textContent = "Copied"), (e) => ($("err").textContent = e.message));
+</script>
+</html>

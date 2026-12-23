@@ -30,7 +30,8 @@ export function AuditView() {
         <button className="btn" onClick={load}>Refresh</button>
       </div>
       <p className="muted">
-        Every write attempt is recorded here, encrypted on disk and hash-chained so that removed or edited entries are detected.
+        Every write attempt is recorded here, encrypted on disk and hash-chained so that removed or edited entries are detected. Passwords and
+        keys in commands are masked. The SHA-256 is of the exact text that was shown and sent.
       </p>
       {error && <div className="callout callout-error">{error}</div>}
       {r && (

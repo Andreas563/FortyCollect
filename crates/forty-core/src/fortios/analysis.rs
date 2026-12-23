@@ -538,24 +538,26 @@ fn policy_checks(c: &mut Ctx) {
 
     // Shadowed policies: a later rule that can never match because an earlier
     // enabled rule in the same VDOM covers all of its traffic.
-    let enabled: Vec<&Policy> = s.policies.iter().filter(|p| p.enabled).collect();
-    for (i, later) in enabled.iter().enumerate() {
-        for earlier in &enabled[..i] {
-            if earlier.negated || later.negated || earlier.vdom != later.vdom || !earlier.users.is_empty() || earlier.internet_service || earlier.schedule != "always" {
-                continue;
-            }
-            let covers = |a: &[String], b: &[String]| is_all(a) || b.iter().all(|x| a.contains(x));
-            // "all" as destination does not match traffic to a virtual IP.
-            let vip = |x: &String| s.names.vips.iter().any(|v| v.name == *x && v.vdom == later.vdom);
-            if later.dstaddr.iter().any(|x| vip(x) && !earlier.dstaddr.contains(x)) {
-                continue;
-            }
-            if covers(&earlier.srcintf, &later.srcintf)
-                && covers(&earlier.dstintf, &later.dstintf)
-                && covers(&earlier.srcaddr, &later.srcaddr)
+    let vips: HashSet<(&str, Option<&str>)> = s.names.vips.iter().map(|v| (v.name.as_str(), v.vdom.as_deref())).collect();
+    // An empty list means the policy matches on something else, such as an
+    // Internet Service, so it is not covered by a list of addresses.
+    let covers = |a: &[String], b: &[String]| is_all(a) || (!b.is_empty() && b.iter().all(|x| a.contains(x)));
+    // Earlier policies per VDOM that could cover a later one.
+    let mut above: HashMap<Option<&str>, Vec<&Policy>> = HashMap::new();
+    for later in s.policies.iter().filter(|p| p.enabled && !p.negated) {
+        let list = above.entry(later.vdom.as_deref()).or_default();
+        // "all" as destination does not match traffic to a virtual IP.
+        let vip: Vec<&String> = later.dstaddr.iter().filter(|x| vips.contains(&(x.as_str(), later.vdom.as_deref()))).collect();
+        let found = list.iter().find(|earlier| {
+            covers(&earlier.srcaddr, &later.srcaddr)
                 && covers(&earlier.dstaddr, &later.dstaddr)
                 && covers(&earlier.service, &later.service)
-            {
+                && covers(&earlier.srcintf, &later.srcintf)
+                && covers(&earlier.dstintf, &later.dstintf)
+                && vip.iter().all(|x| earlier.dstaddr.contains(x))
+        });
+        match found {
+            Some(earlier) => {
                 c.add(
                     &format!("policy-shadow-{}{}", later.id, suffix(later.vdom.as_deref())),
                     Severity::Medium,
@@ -572,8 +574,10 @@ fn policy_checks(c: &mut Ctx) {
                     None,
                     None,
                 );
-                break;
             }
+            // A shadowed policy adds nothing to what is already covered.
+            None if later.users.is_empty() && !later.internet_service && later.schedule == "always" => list.push(later),
+            None => {}
         }
     }
 
@@ -1232,6 +1236,9 @@ end
         assert!(ids(&c("", "y")).contains(&"policy-shadow-2".to_string()));
         assert!(!ids(&c("", "web")).contains(&"policy-shadow-2".to_string()));
         assert!(!ids(&c("        set srcaddr-negate enable\n", "y")).contains(&"policy-shadow-2".to_string()));
+        // An Internet Service policy has no destination list, which is not "covered".
+        let isdb = "config firewall policy\n    edit 1\n        set srcintf \"a\"\n        set dstintf \"b\"\n        set srcaddr \"all\"\n        set dstaddr \"y\"\n        set service \"HTTPS\"\n    next\n    edit 2\n        set srcintf \"a\"\n        set dstintf \"b\"\n        set srcaddr \"x\"\n        set internet-service enable\n        set internet-service-name \"Microsoft-Office365\"\n    next\nend\n";
+        assert!(!ids(isdb).contains(&"policy-shadow-2".to_string()));
     }
 
     #[test]

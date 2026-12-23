@@ -123,6 +123,19 @@ impl SshSession {
         r.pop().map(|(_, o)| o).unwrap_or_else(|| Err(NetError::Other("no output".into())))
     }
 
+    /// Run one read-only command the user typed. Some never end by themselves
+    /// (`diagnose sys top` without a count), so after `limit` the session is
+    /// closed and what was printed until then is returned.
+    pub async fn read_for(&self, command: &str, limit: Duration) -> Result<String, NetError> {
+        if let CliClass::Write(why) = classify_cli(command) {
+            return Err(NetError::Other(format!("refusing to run a non-read command over the read path: {why}")));
+        }
+        let (mut ch, host) = self.open_console().await?;
+        let r = run_in_console(&mut ch, &host, command, None, Some(limit)).await;
+        let _ = ch.close().await;
+        r
+    }
+
     /// Run several read-only commands in one interactive console. FortiOS
     /// holds exec commands behind a post-login banner, so the console is
     /// used instead: the banner is accepted, `--More--` pages are skipped and
@@ -147,7 +160,7 @@ impl SshSession {
             }
             let (ch, host) = console.as_mut().unwrap();
             self.say(format!("SSH: running `{l}`"));
-            let r = run_in_console(ch, host, l, self.progress.as_ref()).await;
+            let r = run_in_console(ch, host, l, self.progress.as_ref(), None).await;
             match &r {
                 Ok(t) => self.say(format!("SSH: `{l}` done ({} lines)", t.lines().count())),
                 Err(e) => self.say(format!("SSH: `{l}` failed: {e}")),
@@ -194,7 +207,7 @@ impl SshSession {
                     Some(h) => {
                         log.push(format!("prompt host: {h}"));
                         let t = std::time::Instant::now();
-                        match run_in_console(&mut ch, &h, "get system status", None).await {
+                        match run_in_console(&mut ch, &h, "get system status", None, None).await {
                             Ok(o) => {
                                 log.push(format!("get system status: OK in {:.1} s, {} lines", t.elapsed().as_secs_f32(), o.lines().count()));
                                 for l in o.lines().filter(|l| l.starts_with("Version") || l.starts_with("Hostname") || l.starts_with("Virtual domain") || l.starts_with("Operation Mode")).take(6) {
@@ -477,17 +490,26 @@ pub fn clean_paging(text: &str) -> String {
     out
 }
 
-/// Type one command, page through `--More--`, and return what it printed.
-async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str, progress: Option<&crate::Progress>) -> Result<String, NetError> {
+/// Type one command, page through `--More--`, and return what it printed. With
+/// a `limit`, a command that is still running then returns what it has.
+async fn run_in_console(ch: &mut russh::Channel<client::Msg>, host: &str, command: &str, progress: Option<&crate::Progress>, limit: Option<Duration>) -> Result<String, NetError> {
     let mut lines = 0usize;
     let mut next_report = 2000usize;
     ch.data(format!("{command}\n").as_bytes()).await.map_err(|e| NetError::Connect(e.to_string()))?;
     let mut buf: Vec<u8> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+    let deadline = tokio::time::Instant::now() + limit.unwrap_or(Duration::from_secs(900));
     loop {
-        let until = std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(60));
+        let until = if limit.is_some() { deadline } else { std::cmp::min(deadline, tokio::time::Instant::now() + Duration::from_secs(60)) };
         match tokio::time::timeout_at(until, ch.wait()).await {
-            Err(_) => return Err(NetError::Timeout),
+            Err(_) => {
+                return match limit {
+                    Some(l) if !buf.is_empty() => {
+                        let text = clean_paging(&String::from_utf8_lossy(&buf));
+                        Ok(format!("{}\n(stopped by FortyCollect: the command had not finished after {} s)\n", cut_output(&text, command).trim_end(), l.as_secs()))
+                    }
+                    _ => Err(NetError::Timeout),
+                }
+            }
             Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                 buf.extend_from_slice(&data);
                 if buf.len() > MAX_OUTPUT {

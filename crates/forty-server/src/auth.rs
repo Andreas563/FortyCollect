@@ -50,6 +50,12 @@ impl Sessions {
         }
     }
 
+    /// Sign out everyone except the holder of this token.
+    pub fn keep_only(&self, token: &str) {
+        let key = sha256_hex(token.as_bytes());
+        self.0.lock().unwrap().retain(|k, _| *k == key);
+    }
+
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
@@ -104,7 +110,9 @@ mod tests {
         assert!(s.valid(&t) && !s.valid("other"));
         let later = Instant::now() + IDLE + Duration::from_secs(1);
         assert!(!s.valid_at(&t, later));
-        let t = s.create();
+        let (t, other) = (s.create(), s.create());
+        s.keep_only(&t);
+        assert!(s.valid(&t) && !s.valid(&other));
         s.clear();
         assert!(!s.valid(&t) && s.sweep());
     }

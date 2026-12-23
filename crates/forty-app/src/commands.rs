@@ -2,7 +2,7 @@
 
 use forty_core::audit::{AuditEvent, AuditReport, NewEntry};
 use forty_core::crypto::HybridPublicKey;
-use forty_core::guard::{Mode, StagedWrite, Target, WriteAction};
+use forty_core::guard::{Mode, StagedWrite, WriteAction};
 use forty_core::vault::{CustomerSummary, DeviceInput};
 use serde::Serialize;
 use uuid::Uuid;
@@ -148,15 +148,7 @@ pub fn write_pending(app: &App) -> CmdResult<Vec<StagedWrite>> {
 
 pub fn write_stage(app: &App, device_id: Uuid, action: WriteAction, reason: String) -> CmdResult<StagedWrite> {
     with_core(app, |c| {
-        let d = c.vault.device(device_id)?;
-        let target = Target {
-            device_id,
-            label: c.vault.device_label(device_id)?,
-            host: d.host.clone(),
-            api_port: d.api_port,
-            ssh_port: d.ssh_port,
-            ssh_username: d.credentials.ssh_username.clone(),
-        };
+        let target = c.vault.target(device_id)?;
         let s = c.guard.stage(target, action, &reason)?;
         c.audit.append(NewEntry {
             event: Some(AuditEvent::Staged),

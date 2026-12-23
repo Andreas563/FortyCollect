@@ -34,7 +34,7 @@ export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Pr
     try {
       if (await api.backupImport()) {
         await reload();
-        setMsg("Backup imported. The vault was replaced with the backup contents.");
+        setMsg("Backup imported. The vault was replaced with the backup contents. The previous vault is kept, still encrypted, next to the vault file (.before-import).");
       }
     } catch (e) {
       setError(errText(e));
@@ -112,7 +112,7 @@ function ChangePassphrase() {
     try {
       await server.changePassphrase(f.current, f.next);
       setF({ current: "", next: "", again: "" });
-      setMsg({ ok: true, text: "The passphrase was changed." });
+      setMsg({ ok: true, text: "The passphrase was changed. Other browsers were signed out." });
     } catch (e) {
       setMsg({ ok: false, text: errText(e) });
     } finally {

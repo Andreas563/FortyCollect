@@ -70,6 +70,9 @@ pub struct AuditHead {
     pub hash: String,
 }
 
+/// Entries with the hash of each.
+type Chain = Vec<(AuditEntry, String)>;
+
 pub struct AuditLog {
     path: PathBuf,
     key: SymKey,
@@ -132,7 +135,7 @@ impl AuditLog {
         }
         let mut f = private(OpenOptions::new().create(true).read(true).append(true)).open(&self.path)?;
         // A line cut short by a crash must not swallow this one.
-        let mut last = [b'\n'];
+        let mut last = *b"\n";
         if f.metadata()?.len() > 0 {
             f.seek(SeekFrom::End(-1))?;
             f.read_exact(&mut last)?;
@@ -154,7 +157,7 @@ impl AuditLog {
     }
 
     /// Entries with their hashes, and what is wrong with the chain.
-    fn parse(&self) -> Result<(Vec<(AuditEntry, String)>, Vec<String>)> {
+    fn parse(&self) -> Result<(Chain, Vec<String>)> {
         let mut entries = Vec::new();
         let mut problems = Vec::new();
         let text = match fs::read_to_string(&self.path) {

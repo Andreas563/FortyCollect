@@ -313,10 +313,24 @@ pub async fn fetch(rest: &RestClient, w: &Want) -> Result<HealthReport, NetError
     let mut r = HealthReport::default();
     let all = if w.multi_vdom { "?vdom=*" } else { "" };
     let mut errors = vec![];
+    let certs = if w.multi_vdom { "/api/v2/monitor/system/available-certificates?vdom=*" } else { "/api/v2/monitor/system/available-certificates?scope=global" };
+    let p = |path: &str| format!("/api/v2/monitor/{path}{all}");
+    let (sdwan, bgp, ospf, rogue) = (p("virtual-wan/health-check"), p("router/bgp/neighbors"), p("router/ospf/neighbors"), p("wifi/rogue_ap"));
+    let paths = [
+        (true, "/api/v2/monitor/license/status"),
+        (true, certs),
+        (true, "/api/v2/monitor/system/sensor-info"),
+        (w.sdwan, &sdwan),
+        (w.ha, "/api/v2/monitor/system/ha-checksums"),
+        (w.bgp, &bgp),
+        (w.ospf, &ospf),
+        (w.wifi, &rogue),
+    ];
+    let mut got = rest.get_many(paths.iter().filter(|(wanted, _)| *wanted).map(|(_, p)| p.to_string()).collect()).await;
     // Identity and login problems concern the whole view; a missing endpoint does not.
     macro_rules! load {
         ($path:expr, $what:expr, |$v:ident| $use:expr) => {
-            match rest.get($path).await {
+            match got.take($path) {
                 Ok($v) => $use,
                 Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. } | NetError::Connect(_) | NetError::Timeout)) => return Err(e),
                 // Not on this model or version.
@@ -326,23 +340,22 @@ pub async fn fetch(rest: &RestClient, w: &Want) -> Result<HealthReport, NetError
         };
     }
     load!("/api/v2/monitor/license/status", "Licences", |v| r.licences = parse_licences(&v));
-    let certs = if w.multi_vdom { "/api/v2/monitor/system/available-certificates?vdom=*" } else { "/api/v2/monitor/system/available-certificates?scope=global" };
     load!(certs, "Certificates", |v| r.certificates = parse_certificates(&v));
     load!("/api/v2/monitor/system/sensor-info", "Sensors", |v| r.sensors = parse_sensors(&v));
     if w.sdwan {
-        load!(&format!("/api/v2/monitor/virtual-wan/health-check{all}"), "SD-WAN", |v| r.sdwan = parse_sdwan(&v));
+        load!(&sdwan, "SD-WAN", |v| r.sdwan = parse_sdwan(&v));
     }
     if w.ha {
         load!("/api/v2/monitor/system/ha-checksums", "HA checksums", |v| r.ha = parse_ha(&v));
     }
     if w.bgp {
-        load!(&format!("/api/v2/monitor/router/bgp/neighbors{all}"), "BGP", |v| r.neighbours.extend(parse_neighbours(&v, "BGP")));
+        load!(&bgp, "BGP", |v| r.neighbours.extend(parse_neighbours(&v, "BGP")));
     }
     if w.ospf {
-        load!(&format!("/api/v2/monitor/router/ospf/neighbors{all}"), "OSPF", |v| r.neighbours.extend(parse_neighbours(&v, "OSPF")));
+        load!(&ospf, "OSPF", |v| r.neighbours.extend(parse_neighbours(&v, "OSPF")));
     }
     if w.wifi {
-        load!(&format!("/api/v2/monitor/wifi/rogue_ap{all}"), "Rogue APs", |v| r.rogue_aps = parse_rogue(&v));
+        load!(&rogue, "Rogue APs", |v| r.rogue_aps = parse_rogue(&v));
     }
     r.errors = errors;
     Ok(r)

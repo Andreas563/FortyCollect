@@ -160,6 +160,23 @@ try {
   ok(await modal.getByRole("button", { name: /^Push to/ }).isDisabled(), "a push needs its own confirmation");
   await modal.getByRole("button", { name: "Cancel" }).click();
   ok((await record("fgt74")).typed.length === before.typed.length, "cancel sends nothing");
+  // The FortiGate is edited (in another tab) while the pop-up is open.
+  const setPort = (port) =>
+    page.evaluate(async (ssh_port) => {
+      const rpc = async (cmd, args) => (await fetch("/api/rpc", { method: "POST", headers: { "Content-Type": "application/json", "X-FortyCollect": "1" }, body: JSON.stringify({ cmd, args }) })).json();
+      const d = (await rpc("vault_list", {}))[0].sites[0].devices[0];
+      await rpc("device_update", { id: d.id, input: { name: d.name, host: d.host, ssh_port, vdom: d.vdom } });
+    }, port);
+  await card.getByRole("button", { name: "Push this fix…" }).click();
+  await modal.locator("pre.payload").first().waitFor();
+  await setPort(2222);
+  await modal.locator('input[type="checkbox"]').check();
+  await modal.getByRole("button", { name: /^Push to/ }).click();
+  ok(await modal.getByText("nothing was sent").waitFor().then(() => true, () => false), "a FortiGate changed after the pop-up opened is not sent to");
+  await shot("08-changed-target");
+  await modal.getByRole("button", { name: "Close" }).click();
+  await setPort(22);
+  ok((await record("fgt74")).typed.length === before.typed.length, "and it received nothing");
   await card.getByRole("button", { name: "Push this fix…" }).click();
   await modal.locator("pre.payload").first().waitFor();
   const push = lines(await modal.locator("pre.payload").first().innerText());
@@ -251,8 +268,11 @@ try {
   console.log("FAIL", String(e).slice(0, 1500));
   await shot("error").catch(() => undefined);
 }
-// The two refused passphrases and the locked session are expected 4xx answers.
-const odd = problems.filter((p) => !/status of 40[13]/.test(p));
+// The refused passphrases, the locked session and the one refused push are
+// expected 4xx answers.
+const refused = problems.filter((p) => /status of 400/.test(p));
+ok(refused.length === 1, "only the refused push failed", String(refused.length));
+const odd = problems.filter((p) => !/status of 40[013]/.test(p));
 ok(odd.length === 0, "no errors in the browser console", odd.slice(0, 5).join(" | "));
 writeFileSync("/out/result.txt", failed ? `${failed} failed\n` : "all passed\n");
 console.log(failed ? `${failed} check(s) failed` : "All checks passed");

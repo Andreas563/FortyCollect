@@ -56,18 +56,6 @@ pub struct LogPage {
     pub path: String,
 }
 
-fn enc(s: &str) -> String {
-    let mut o = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            o.push(b as char);
-        } else {
-            o.push_str(&format!("%{b:02X}"));
-        }
-    }
-    o
-}
-
 pub fn build_path(q: &LogQuery) -> Result<String, NetError> {
     if !DEVICES.contains(&q.device.as_str()) {
         return Err(NetError::Other(format!("unknown log device {}", q.device)));
@@ -82,7 +70,7 @@ pub fn build_path(q: &LogQuery) -> Result<String, NetError> {
             return Err(NetError::Other("filter too long".into()));
         }
         p.push_str("&filter=");
-        p.push_str(&enc(f));
+        p.push_str(&crate::rest::enc(f));
     }
     Ok(p)
 }

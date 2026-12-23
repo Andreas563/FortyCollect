@@ -264,14 +264,7 @@ impl Vault {
     pub fn open(path: impl Into<PathBuf>, root: RootSecret) -> Result<Self> {
         let path = path.into();
         let data = if path.exists() {
-            let raw = fs::read(&path)?;
-            let env: Envelope = serde_json::from_slice(&raw)?;
-            if env.format != FORMAT {
-                return Err(Error::Invalid(format!("unknown vault format {}", env.format)));
-            }
-            let dek = crypto::unwrap_key(&env.wrapped_dek, &root.identity())?;
-            let plain = dek.open(&env.data, DATA_AAD)?;
-            serde_json::from_slice(&plain)?
+            serde_json::from_slice(&open_sealed(&fs::read(&path)?, &root)?)?
         } else {
             VaultData::default()
         };
@@ -519,20 +512,6 @@ impl Vault {
         })
     }
 
-    /// Forget a pinned identity so it is asked for again on next connect.
-    pub fn clear_pin(&mut self, id: Uuid, tls: bool, ssh: bool) -> Result<()> {
-        self.change(|v| {
-            let d = v.device_mut(id)?;
-            if tls {
-                d.tls_fingerprint = None;
-            }
-            if ssh {
-                d.ssh_host_key = None;
-            }
-            Ok(())
-        })
-    }
-
     /// Produce an encrypted backup that only `recipient` can open.
     pub fn export_backup(&self, recipient: &HybridPublicKey) -> Result<Vec<u8>> {
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&self.data)?);
@@ -542,13 +521,10 @@ impl Vault {
     /// Replace the vault contents with a backup made for this installation.
     /// The vault it replaces is kept, still encrypted, as `<vault>.before-import`.
     pub fn import_backup(&mut self, bytes: &[u8]) -> Result<()> {
-        let env: Envelope = serde_json::from_slice(bytes)?;
-        if env.format != FORMAT {
+        if serde_json::from_slice::<Envelope>(bytes).map_or(true, |e| e.format != FORMAT) {
             return Err(Error::Invalid("not a FortyCollect backup".into()));
         }
-        let dek = crypto::unwrap_key(&env.wrapped_dek, &self.root.identity())
-            .map_err(|_| Error::Invalid("this backup was made for a different installation".into()))?;
-        let plain = dek.open(&env.data, DATA_AAD)?;
+        let plain = open_sealed(bytes, &self.root).map_err(|_| Error::Invalid("this backup was made for a different installation".into()))?;
         let data: VaultData = serde_json::from_slice(&plain)?;
         if self.path.exists() {
             let mut old = self.path.clone().into_os_string();

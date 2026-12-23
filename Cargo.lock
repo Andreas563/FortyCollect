@@ -1595,7 +1595,6 @@ dependencies = [
 name = "forty-net"
 version = "0.6.1"
 dependencies = [
- "base64 0.22.1",
  "forty-core",
  "futures",
  "hex",
@@ -1623,7 +1622,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "zeroize",
 ]
 
 [[package]]

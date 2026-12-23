@@ -139,7 +139,6 @@ pub async fn rpc(app: &App, cmd: &str, args: Value) -> CmdResult<Value> {
         "guard_arm" => out(c::guard_arm(app, a.get("minutes")?)?),
         "guard_disarm" => out(c::guard_disarm(app)?),
         "cli_classify" => out(forty_core::guard::classify_cli(&a.get::<String>("line")?)),
-        "write_pending" => out(c::write_pending(app)?),
         "write_stage" => out(c::write_stage(app, a.get("deviceId")?, a.get("action")?, a.get("reason")?)?),
         "write_cancel" => out(c::write_cancel(app, a.get("id")?)?),
         "write_confirm" => out(net::confirm_and_send(app, a.get("id")?, a.get("digest")?).await?),
@@ -165,7 +164,6 @@ pub async fn rpc(app: &App, cmd: &str, args: Value) -> CmdResult<Value> {
         }
         "device_collect" => out(net::device_collect(app, a.get("deviceId")?, a.get("note")?).await?),
         "device_trust" => out(net::device_trust(app, a.get("deviceId")?, a.get("channel")?, a.get("fingerprint")?)?),
-        "device_untrust" => out(net::device_untrust(app, a.get("deviceId")?, a.get("channel")?)?),
         "sessions_fetch" => out(net::sessions_fetch(app, a.get("deviceId")?, a.get("filter")?).await?),
         "cli_read" => out(net::cli_read(app, a.get("deviceId")?, a.get("command")?).await?),
         other => Err(format!("unknown command `{other}`")),

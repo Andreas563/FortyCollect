@@ -132,26 +132,65 @@ pub fn config_import_bytes(app: &App, bytes: &[u8], label: &str) -> CmdResult<St
 
 // ----- Live -----------------------------------------------------------------
 
+/// How a call to a FortiGate went. `Ok` holds a struct whose fields are placed
+/// next to `status`.
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum CollectOutcome {
-    Ok { snapshot_id: String, warnings: Vec<String> },
+pub enum Outcome<T> {
+    Ok(T),
     /// The device presented an identity that is not pinned yet.
-    TrustRequired { channel: String, fingerprint: String },
+    TrustRequired { channel: &'static str, fingerprint: String },
     /// The pinned identity changed. The UI accepts it and the audit log records it.
-    IdentityChanged { channel: String, expected: String, got: String },
+    IdentityChanged { channel: &'static str, expected: String, got: String },
+    /// Only for typed commands: this one is not a read.
+    NeedsConfirmation { why: String },
     Failed { message: String },
 }
 
-fn outcome_from(e: NetError, channel: &str) -> CollectOutcome {
-    match e {
-        NetError::UntrustedCert { fingerprint } | NetError::UntrustedHostKey { fingerprint } => {
-            CollectOutcome::TrustRequired { channel: channel.into(), fingerprint }
+#[derive(Serialize)]
+pub struct Data<T> {
+    data: T,
+}
+
+pub type Fetched<T> = Outcome<Data<T>>;
+
+#[derive(Serialize)]
+pub struct Collected {
+    snapshot_id: String,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct SessionData {
+    report: SessionReport,
+}
+
+#[derive(Serialize)]
+pub struct Output {
+    output: String,
+}
+
+impl<T> From<NetError> for Outcome<T> {
+    fn from(e: NetError) -> Self {
+        match e {
+            NetError::UntrustedCert { fingerprint } => Self::TrustRequired { channel: "https", fingerprint },
+            NetError::UntrustedHostKey { fingerprint } => Self::TrustRequired { channel: "ssh", fingerprint },
+            NetError::CertChanged { expected, got } => Self::IdentityChanged { channel: "https", expected, got },
+            NetError::HostKeyChanged { expected, got } => Self::IdentityChanged { channel: "ssh", expected, got },
+            other => Self::failed(other.to_string()),
         }
-        NetError::CertChanged { expected, got } | NetError::HostKeyChanged { expected, got } => {
-            CollectOutcome::IdentityChanged { channel: channel.into(), expected, got }
-        }
-        other => CollectOutcome::Failed { message: other.to_string() },
+    }
+}
+
+impl<T> Outcome<T> {
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed { message: message.into() }
+    }
+}
+
+impl<T> Fetched<T> {
+    fn data(data: T) -> Self {
+        Self::Ok(Data { data })
     }
 }
 
@@ -180,15 +219,15 @@ async fn ssh_for(d: &Device) -> Option<Result<SshSession, NetError>> {
 type SshCollected = (Snapshot, Option<forty_core::fortios::config::ConfigDoc>, Option<String>, Vec<String>, &'static str);
 
 /// Collect the configuration and status over SSH only.
-async fn ssh_collect(dev: &Device, label: &str, say: &forty_net::Progress) -> Result<SshCollected, CollectOutcome> {
+async fn ssh_collect(dev: &Device, label: &str, say: &forty_net::Progress) -> Result<SshCollected, Outcome<Collected>> {
     match ssh_for(dev).await {
-        None => Err(CollectOutcome::Failed { message: "no API token or SSH credentials stored for this FortiGate".into() }),
+        None => Err(Outcome::failed("no API token or SSH credentials stored for this FortiGate")),
         Some(Err(e)) => {
             say(match &e {
                 NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. } => "SSH: new host key, accepting it".to_string(),
                 _ => format!("SSH: failed: {e}"),
             });
-            Err(outcome_from(e, "ssh"))
+            Err(e.into())
         }
         Some(Ok(mut s)) => {
             say("SSH: connected, host key OK, logged in".into());
@@ -199,10 +238,10 @@ async fn ssh_collect(dev: &Device, label: &str, say: &forty_net::Progress) -> Re
             let (_, status) = res.pop().unwrap();
             let text = match cfg {
                 Ok(t) if t.contains("config system") => t,
-                Ok(t) => return Err(CollectOutcome::Failed { message: format!("`show full-configuration` returned no configuration: {}", t.chars().take(300).collect::<String>()) }),
-                Err(e) => return Err(CollectOutcome::Failed { message: e.to_string() }),
+                Ok(t) => return Err(Outcome::failed(format!("`show full-configuration` returned no configuration: {}", t.chars().take(300).collect::<String>()))),
+                Err(e) => return Err(Outcome::failed(e.to_string())),
             };
-            let doc = parse(&text).map_err(|e| CollectOutcome::Failed { message: e.to_string() })?;
+            let doc = parse(&text).map_err(|e| Outcome::failed(e.to_string()))?;
             let mut snap = Snapshot::from_config(&doc, label);
             if let Ok(st) = &status {
                 apply_system_status(&mut snap, st);
@@ -255,7 +294,7 @@ fn apply_system_status(snap: &mut Snapshot, text: &str) {
     }
 }
 
-pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) -> CmdResult<CollectOutcome> {
+pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) -> CmdResult<Outcome<Collected>> {
     let (dev, label) = device_copy(app, device_id)?;
     let say: forty_net::Progress = {
         let emit = app.emit.clone();
@@ -266,7 +305,7 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
 
     let rest = match rest_for(&dev) {
         Some(Ok(r)) => Some(r),
-        Some(Err(e)) => return Ok(outcome_from(e, "https")),
+        Some(Err(e)) => return Ok(e.into()),
         None => None,
     };
 
@@ -277,8 +316,7 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
                 let src = if c.config_over_ssh { "ssh" } else { "rest" };
                 (c.snapshot, c.config, c.config_text, c.warnings, src)
             }
-            Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) => return Ok(outcome_from(e, "https")),
-            Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Ok(outcome_from(e, "ssh")),
+            Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. } | NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. })) => return Ok(e.into()),
             Err(e) => {
                 // REST unreachable (wrong port, profile, trusted hosts …): use SSH.
                 let rest_err = e.to_string();
@@ -289,7 +327,7 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
                         w.insert(0, format!("REST API failed on port {} ({rest_err}); collected over SSH instead.{hint}", dev.api_port));
                         (sn, d, t, w, src)
                     }
-                    Err(CollectOutcome::Failed { message }) => return Ok(CollectOutcome::Failed { message: format!("REST: {rest_err}. SSH: {message}") }),
+                    Err(Outcome::Failed { message }) => return Ok(Outcome::failed(format!("REST: {rest_err}. SSH: {message}"))),
                     Err(o) => return Ok(o),
                 }
             }
@@ -354,7 +392,7 @@ pub async fn device_collect(app: &App, device_id: Uuid, note: Option<String>) ->
         Ok(())
     })?;
     say("Done".into());
-    Ok(CollectOutcome::Ok { snapshot_id: id, warnings })
+    Ok(Outcome::Ok(Collected { snapshot_id: id, warnings }))
 }
 
 /// Pin a device identity. FortyCollect accepts new and changed certificates
@@ -389,34 +427,16 @@ pub fn device_trust(app: &App, device_id: Uuid, channel: String, fingerprint: St
     })
 }
 
-/// Forget a pinned identity (after the user confirmed a certificate change).
-pub fn device_untrust(app: &App, device_id: Uuid, channel: String) -> CmdResult<()> {
-    with_core(app, |c| match channel.as_str() {
-        "https" => c.vault.clear_pin(device_id, true, false),
-        "ssh" => c.vault.clear_pin(device_id, false, true),
-        _ => Err(forty_core::Error::Invalid("unknown channel".into())),
-    })
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum SessionsOutcome {
-    Ok { report: SessionReport },
-    TrustRequired { channel: String, fingerprint: String },
-    IdentityChanged { channel: String, expected: String, got: String },
-    Failed { message: String },
-}
-
-pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -> CmdResult<SessionsOutcome> {
+pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -> CmdResult<Outcome<SessionData>> {
     let (dev, _) = device_copy(app, device_id)?;
     let snap = || snapshot_of(app, device_id);
     let rest_err = match rest_for(&dev) {
         Some(Ok(rest)) => match sessions::fetch(&rest, &filter).await {
-            Ok((list, total)) => return Ok(SessionsOutcome::Ok { report: sessions::analyse(list, total, snap().as_deref()) }),
+            Ok((list, total)) => return Ok(Outcome::Ok(SessionData { report: sessions::analyse(list, total, snap().as_deref()) })),
             Err(e @ NetError::NotFound { .. }) => Some(e.to_string()),
-            Err(e) => return Ok(trust_or_fail(e, "https")),
+            Err(e) => return Ok(e.into()),
         },
-        Some(Err(e)) => return Ok(trust_or_fail(e, "https")),
+        Some(Err(e)) => return Ok(e.into()),
         None => None,
     };
     // SSH fallback: `get system session list` (fewer details, no byte counts).
@@ -427,24 +447,15 @@ pub async fn sessions_fetch(app: &App, device_id: Uuid, filter: SessionFilter) -
             match out {
                 Ok(t) => {
                     let list = sessions::parse_session_list(&t, &filter);
-                    Ok(SessionsOutcome::Ok { report: sessions::analyse(list, None, snap().as_deref()) })
+                    Ok(Outcome::Ok(SessionData { report: sessions::analyse(list, None, snap().as_deref()) }))
                 }
-                Err(e) => Ok(SessionsOutcome::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
+                Err(e) => Ok(Outcome::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
             }
         }
-        Some(Err(e)) => Ok(trust_or_fail(e, "ssh")),
-        None => Ok(SessionsOutcome::Failed {
+        Some(Err(e)) => Ok(e.into()),
+        None => Ok(Outcome::Failed {
             message: rest_err.unwrap_or_else(|| "the session view needs a REST API token or SSH login for this FortiGate".into()),
         }),
-    }
-}
-
-fn trust_or_fail(e: NetError, channel: &str) -> SessionsOutcome {
-    match outcome_from(e, channel) {
-        CollectOutcome::TrustRequired { channel, fingerprint } => SessionsOutcome::TrustRequired { channel, fingerprint },
-        CollectOutcome::IdentityChanged { channel, expected, got } => SessionsOutcome::IdentityChanged { channel, expected, got },
-        CollectOutcome::Failed { message } => SessionsOutcome::Failed { message },
-        CollectOutcome::Ok { .. } => unreachable!(),
     }
 }
 
@@ -452,39 +463,22 @@ fn trust_or_fail(e: NetError, channel: &str) -> SessionsOutcome {
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Run a read-only CLI command over SSH (troubleshooting).
-pub async fn cli_read(app: &App, device_id: Uuid, command: String) -> CmdResult<CollectOutcomeText> {
+pub async fn cli_read(app: &App, device_id: Uuid, command: String) -> CmdResult<Outcome<Output>> {
     if let CliClass::Write(why) = classify_cli(&command) {
-        return Ok(CollectOutcomeText::NeedsConfirmation { why });
+        return Ok(Outcome::NeedsConfirmation { why });
     }
     let (dev, _) = device_copy(app, device_id)?;
     let s = match ssh_for(&dev).await {
-        None => return Ok(CollectOutcomeText::Failed { message: "no SSH username and password/key stored for this FortiGate".into() }),
-        Some(Err(e)) => {
-            return Ok(match outcome_from(e, "ssh") {
-                CollectOutcome::TrustRequired { channel, fingerprint } => CollectOutcomeText::TrustRequired { channel, fingerprint },
-                CollectOutcome::IdentityChanged { channel, expected, got } => CollectOutcomeText::IdentityChanged { channel, expected, got },
-                CollectOutcome::Failed { message } => CollectOutcomeText::Failed { message },
-                CollectOutcome::Ok { .. } => unreachable!(),
-            })
-        }
+        None => return Ok(Outcome::failed("no SSH username and password/key stored for this FortiGate")),
+        Some(Err(e)) => return Ok(e.into()),
         Some(Ok(s)) => s,
     };
     let r = s.read_for(&command, READ_LIMIT).await;
     s.close().await;
     Ok(match r {
-        Ok(output) => CollectOutcomeText::Ok { output: redact(&output) },
-        Err(e) => CollectOutcomeText::Failed { message: e.to_string() },
+        Ok(output) => Outcome::Ok(Output { output: redact(&output) }),
+        Err(e) => Outcome::failed(e.to_string()),
     })
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum CollectOutcomeText {
-    Ok { output: String },
-    NeedsConfirmation { why: String },
-    TrustRequired { channel: String, fingerprint: String },
-    IdentityChanged { channel: String, expected: String, got: String },
-    Failed { message: String },
 }
 
 fn admin_password(d: &Device) -> Option<Zeroizing<String>> {
@@ -596,28 +590,10 @@ pub async fn confirm_and_send(app: &App, id: Uuid, digest: String) -> CmdResult<
 
 // ----- Clients, logs, LLDP --------------------------------------------------
 
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Fetched<T> {
-    Ok { data: T },
-    TrustRequired { channel: String, fingerprint: String },
-    IdentityChanged { channel: String, expected: String, got: String },
-    Failed { message: String },
-}
-
-fn fetched_err<T>(e: NetError, channel: &str) -> Fetched<T> {
-    match outcome_from(e, channel) {
-        CollectOutcome::TrustRequired { channel, fingerprint } => Fetched::TrustRequired { channel, fingerprint },
-        CollectOutcome::IdentityChanged { channel, expected, got } => Fetched::IdentityChanged { channel, expected, got },
-        CollectOutcome::Failed { message } => Fetched::Failed { message },
-        CollectOutcome::Ok { .. } => Fetched::Failed { message: "unexpected".into() },
-    }
-}
-
 fn need_rest<T>(dev: &Device, what: &str) -> Result<RestClient, Fetched<T>> {
     match rest_for(dev) {
         Some(Ok(r)) => Ok(r),
-        Some(Err(e)) => Err(fetched_err(e, "https")),
+        Some(Err(e)) => Err(e.into()),
         None => Err(Fetched::Failed { message: format!("{what} needs a REST API token for this FortiGate") }),
     }
 }
@@ -631,11 +607,11 @@ pub async fn clients_fetch(app: &App, device_id: Uuid) -> CmdResult<Fetched<fort
             // If every source failed on identity, surface the trust prompt.
             if rep.clients.is_empty() && !rep.errors.is_empty() {
                 if let Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) = rest.get("/api/v2/monitor/system/status").await {
-                    return Ok(fetched_err(e, "https"));
+                    return Ok(e.into());
                 }
             }
         }
-        Some(Err(e)) => return Ok(fetched_err(e, "https")),
+        Some(Err(e)) => return Ok(e.into()),
         None => rep.errors.push("No REST API token: reading ARP and DHCP over SSH instead (no Wi-Fi or switch-port details).".into()),
     }
     // SSH fallback when REST gave nothing.
@@ -653,12 +629,12 @@ pub async fn clients_fetch(app: &App, device_id: Uuid) -> CmdResult<Fetched<fort
                 }
                 rep.clients = forty_net::clients::from_cli(arp, dhcp);
             }
-            Some(Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. }))) => return Ok(fetched_err(e, "ssh")),
+            Some(Err(e @ (NetError::UntrustedHostKey { .. } | NetError::HostKeyChanged { .. }))) => return Ok(e.into()),
             Some(Err(e)) => rep.errors.push(format!("SSH: {e}")),
             None => {}
         }
     }
-    Ok(Fetched::Ok { data: rep })
+    Ok(Fetched::data(rep))
 }
 
 pub async fn logs_fetch(app: &App, device_id: Uuid, query: forty_net::logs::LogQuery) -> CmdResult<Fetched<forty_net::logs::LogPage>> {
@@ -668,8 +644,8 @@ pub async fn logs_fetch(app: &App, device_id: Uuid, query: forty_net::logs::LogQ
         Err(f) => return Ok(f),
     };
     Ok(match forty_net::logs::fetch(&rest, &query).await {
-        Ok(p) => Fetched::Ok { data: p },
-        Err(e) => fetched_err(e, "https"),
+        Ok(p) => Fetched::data(p),
+        Err(e) => e.into(),
     })
 }
 
@@ -677,19 +653,19 @@ pub async fn lldp_check(app: &App, device_id: Uuid) -> CmdResult<Fetched<forty_n
     let (dev, _) = device_copy(app, device_id)?;
     let snap = match snapshot_of(app, device_id) {
         Some(s) => s,
-        None => return Ok(Fetched::Failed { message: "Collect the FortiGate first so the switches are known.".into() }),
+        None => return Ok(Outcome::failed("Collect the FortiGate first so the switches are known.")),
     };
     if snap.switches.is_empty() {
-        return Ok(Fetched::Failed { message: "This FortiGate manages no FortiSwitches.".into() });
+        return Ok(Outcome::failed("This FortiGate manages no FortiSwitches."));
     }
     let s = match ssh_for(&dev).await {
-        None => return Ok(Fetched::Failed { message: "The LLDP check runs a read-only diagnose command per switch and needs SSH credentials for this FortiGate.".into() }),
-        Some(Err(e)) => return Ok(fetched_err(e, "ssh")),
+        None => return Ok(Outcome::failed("The LLDP check runs a read-only diagnose command per switch and needs SSH credentials for this FortiGate.")),
+        Some(Err(e)) => return Ok(e.into()),
         Some(Ok(s)) => s,
     };
     let rep = forty_net::lldp::run(&s, &snap).await;
     s.close().await;
-    Ok(Fetched::Ok { data: rep })
+    Ok(Fetched::data(rep))
 }
 
 // ----- REST API user auto-setup over SSH -----------------------------------
@@ -1081,12 +1057,12 @@ pub async fn path_check(app: &App, device_id: Uuid, mut query: PathQuery) -> Cmd
     let mut rest_err = None;
     match rest_for(&dev) {
         Some(Ok(r)) => match pathcheck::over_rest(&r, &q, snap.as_deref()).await {
-            Ok(rep) if rep.verdict != "unknown" => return Ok(Fetched::Ok { data: rep }),
+            Ok(rep) if rep.verdict != "unknown" => return Ok(Fetched::data(rep)),
             Ok(rep) => first = Some(rep),
-            Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) => return Ok(fetched_err(e, "https")),
+            Err(e @ (NetError::UntrustedCert { .. } | NetError::CertChanged { .. })) => return Ok(e.into()),
             Err(e) => rest_err = Some(e.to_string()),
         },
-        Some(Err(e)) => return Ok(fetched_err(e, "https")),
+        Some(Err(e)) => return Ok(e.into()),
         None => {}
     }
     // The CLI lookup is the second opinion when the API gives no clear answer.
@@ -1095,14 +1071,14 @@ pub async fn path_check(app: &App, device_id: Uuid, mut query: PathQuery) -> Cmd
             let r = pathcheck::over_ssh(&s, &q, snap.as_deref()).await;
             s.close().await;
             match (r, first) {
-                (Ok(rep), _) => Ok(Fetched::Ok { data: rep }),
-                (Err(_), Some(rep)) => Ok(Fetched::Ok { data: rep }),
+                (Ok(rep), _) => Ok(Fetched::data(rep)),
+                (Err(_), Some(rep)) => Ok(Fetched::data(rep)),
                 (Err(e), None) => Ok(Fetched::Failed { message: format!("{}SSH: {e}", rest_err.map(|r| format!("REST: {r}. ")).unwrap_or_default()) }),
             }
         }
-        Some(Err(e)) if first.is_none() => Ok(fetched_err(e, "ssh")),
+        Some(Err(e)) if first.is_none() => Ok(e.into()),
         _ => Ok(match first {
-            Some(rep) => Fetched::Ok { data: rep },
+            Some(rep) => Fetched::data(rep),
             None => Fetched::Failed { message: rest_err.unwrap_or_else(|| "the path check needs a REST API token or SSH login for this FortiGate".into()) },
         }),
     }
@@ -1130,9 +1106,9 @@ pub async fn health_fetch(app: &App, device_id: Uuid) -> CmdResult<Fetched<Healt
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
             let ssids: Vec<String> = s.ssids.iter().map(|x| x.ssid.clone()).collect();
             r.hints = health::hints(&r, now, &ssids);
-            Fetched::Ok { data: r }
+            Fetched::data(r)
         }
-        Err(e) => fetched_err(e, "https"),
+        Err(e) => e.into(),
     })
 }
 

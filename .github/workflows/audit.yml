@@ -1,0 +1,28 @@
+name: Dependency check
+
+# Known vulnerabilities in the libraries. Weekly, because new ones are found
+# without any change here, and not on pull requests, which they would block.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout does not
+      # handle, so check out with plain git.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: npm audit
+      - run: cargo install cargo-audit --locked && cargo audit

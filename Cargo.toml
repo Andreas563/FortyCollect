@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/forty-core", "crates/forty-net", "crates/forty-app", "crates/forty-server", "src-tauri"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

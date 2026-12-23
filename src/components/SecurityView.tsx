@@ -1,6 +1,7 @@
 import { FormEvent, useState } from "react";
 import { api, AppInfo, errText, HybridPublicKey } from "../api";
 import { server } from "../transport";
+import { UpdateCard } from "./Update";
 
 export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Promise<void> }) {
   const [msg, setMsg] = useState<string | null>(null);
@@ -69,6 +70,8 @@ export function SecurityView({ info, reload }: { info: AppInfo; reload: () => Pr
           <dd>{info.version}</dd>
         </dl>
       </div>
+
+      <UpdateCard version={info.version} />
 
       <div className="card">
         <h2>Backup and moving to another computer</h2>

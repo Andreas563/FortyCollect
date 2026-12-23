@@ -87,11 +87,24 @@ Without installing anything: `docker/dev.sh cargo test -p forty-core` runs a com
 | `src-tauri` | desktop app |
 | `crates/forty-server` | Docker version |
 
-## Installers
+## Updates
 
-The **Build installers** GitHub Actions workflow produces two zip files with the version in their names: Windows installer (NSIS setup + MSI) and Windows portable. Run it from the Actions tab, or push a `v*` tag to also create a draft release.
+The Windows app looks for a new version at start and every 6 hours (can be turned off under **Security**). When there is one, a bar shows what changed and an **Update now** button: it downloads, verifies, installs and starts again.
 
-The installers are not code-signed yet, so Windows SmartScreen will warn on first launch. Signing can be added to the workflow once a certificate is available.
+* **Checked.** Updates come only from this repository's GitHub releases, over HTTPS. Each release has an `update.json` with the version and the size and SHA-256 of each download, and nothing is unpacked or run before they match. An older version is never installed.
+* **Not signed.** These checks catch a damaged or swapped download. They do not protect against someone who gains control of this repository or a maintainer's GitHub account, because that person could publish a release of their own. Use two-factor authentication or a passkey on the account.
+* **Your data is not touched.** The vault, audit log and key are outside the program folder. A change that is being sent to a FortiGate is finished before the app closes.
+* **Setup** installs without administrator rights, the **MSI** asks Windows for them, and the **portable** file is replaced in its folder.
+* **Docker** does not update itself, because that needs control over Docker on the host. Run `git pull --ff-only && docker compose up -d --build`.
+
+## Publish a version
+
+1. Set the version in `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json` and `docker-compose.yml`, and add a section to `CHANGELOG.md`.
+2. Merge to `main` and run the **Build installers** workflow. It builds and publishes the release. A published version is never replaced.
+
+`tests/update/run.ps1` runs real updates on Windows.
+
+The installers are not code-signed yet, so Windows SmartScreen will warn on first launch.
 
 ## Never commit customer data
 

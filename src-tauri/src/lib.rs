@@ -2,6 +2,7 @@
 //! dialogs and passes every other UI call to `forty_app::rpc`.
 
 mod os_keystore;
+mod updater;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +23,9 @@ fn open_core(dir: &Path) -> forty_core::Result<Core> {
 }
 
 #[tauri::command]
-async fn rpc(app: Shared<'_>, cmd: String, args: Value) -> CmdResult<Value> {
+async fn rpc(app: Shared<'_>, updater: State<'_, updater::Updater>, cmd: String, args: Value) -> CmdResult<Value> {
+    // An update waits until a change has been sent completely.
+    let _sending = if cmd.ends_with("_confirm") { Some(updater.sending.read().await) } else { None };
     forty_app::rpc(&app, &cmd, args).await
 }
 
@@ -85,9 +88,25 @@ pub fn run() {
             });
             let version = app.package_info().version.to_string();
             app.manage(Arc::new(App::new(open_core(&dir), &version, "desktop", emit)));
+            app.manage(updater::Updater::new(app.path().app_local_data_dir()?));
+            #[cfg(feature = "update-test")]
+            if std::env::var_os("FORTY_UPDATE_SEED").is_some() {
+                // Something in the vault that the update must leave alone.
+                let app = app.state::<Arc<App>>();
+                let args = serde_json::json!({ "name": "Update test", "notes": "" });
+                tauri::async_runtime::block_on(forty_app::rpc(&app, "customer_add", args))?;
+            }
+            #[cfg(feature = "update-test")]
+            if std::env::var_os("FORTY_UPDATE_PORT").is_some() {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let r = updater::update_install(h.clone(), h.state(), h.state()).await;
+                    eprintln!("update: {r:?}");
+                });
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![rpc, backup_export, backup_import, config_import])
+        .invoke_handler(tauri::generate_handler![rpc, backup_export, backup_import, config_import, updater::update_status, updater::update_set_auto, updater::update_check, updater::update_install])
         .run(tauri::generate_context!())
         .expect("error while running FortyCollect");
 }

@@ -1,0 +1,61 @@
+name: Update test
+
+# A real update on Windows: install one build, let it replace itself with the next.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src-tauri/**
+      - crates/forty-net/src/update.rs
+      - tests/update/**
+      - tools/**
+      - .github/workflows/update-test.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Setup, MSI and portable
+    runs-on: windows-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout does not
+      # handle, so check out with plain git.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - run: npm ci
+      - name: Build two versions
+        shell: bash
+        run: |
+          old=$(jq -r .version src-tauri/tauri.conf.json | tr -d '\r')
+          new=99.0.1
+          echo "OLD=$old" >> "$GITHUB_ENV"
+          echo "NEW=$new" >> "$GITHUB_ENV"
+          npx tauri build --debug --features update-test
+          pwsh tools/package-windows.ps1 -Version "$old" -Target target/debug -Out out/old
+          sed -i "s/^version = \"$old\"/version = \"$new\"/" Cargo.toml
+          sed -i "s/\"version\": \"$old\"/\"version\": \"$new\"/" src-tauri/tauri.conf.json
+          printf '\n## %s\n\n- Test\n' "$new" >> CHANGELOG.md
+          npx tauri build --debug --features update-test
+          pwsh tools/package-windows.ps1 -Version "$new" -Target target/debug -Out out/new
+      - name: Update
+        shell: pwsh
+        run: ./tests/update/run.ps1 -Old out/old -New out/new -OldVersion $env:OLD -NewVersion $env:NEW

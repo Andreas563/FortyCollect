@@ -1,30 +1,21 @@
 name: Build installers
 
-# Builds the Windows (MSI + NSIS) installer and portable zips and publishes them as a pre-release.
-# Runs on demand, and on version tags (v*) where it also creates a draft release.
+# Builds the Windows installer and portable zips. On main it also
+# publishes the release that installed copies update to.
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
+# Actions are pinned to commits: a moved tag cannot change what goes into a
+# release.
 jobs:
   build:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-            args: ""
-            rust_targets: ""
-          # macOS is paused: GitHub's macOS runners were not available
-          # (jobs timed out waiting). Re-add this entry and the macOS
-          # packaging step from git history to build it again.
-    runs-on: ${{ matrix.os }}
+    name: Windows x64
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout does not
       # handle, so check out with plain git.
@@ -38,60 +29,65 @@ jobs:
           git fetch -q --depth=1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
           git remote set-url origin "https://github.com/${{ github.repository }}.git"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_targets }}
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        id: tauri
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: ${{ matrix.args }}
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && format('FortyCollect {0}', github.ref_name) || '' }}
-          releaseDraft: true
-      # Package everything as .zip so it can be downloaded where .exe/.dmg
-      # downloads are blocked.
-      - name: Package zips (Windows)
-        id: pkg
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $v = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
-          New-Item -ItemType Directory -Force out, pkg/installer, pkg/portable | Out-Null
-          Copy-Item target/release/bundle/nsis/*.exe pkg/installer/
-          Copy-Item target/release/bundle/msi/*.msi pkg/installer/
-          Copy-Item target/release/fortycollect.exe "pkg/portable/FortyCollect_${v}_portable.exe"
-          Copy-Item packaging/README-windows.txt pkg/installer/README.txt
-          Copy-Item packaging/README-windows.txt pkg/portable/README.txt
-          Compress-Archive -Path pkg/installer/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Installer.zip"
-          Compress-Archive -Path pkg/portable/* -DestinationPath "out/FortyCollect_${v}_Windows_x64_Portable.zip"
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - uses: actions/upload-artifact@v4
-        with:
-          name: FortyCollect-${{ steps.pkg.outputs.version }}-${{ runner.os }}
-          path: out/*.zip
-          if-no-files-found: error
-      # A pre-release per version gives a stable download page (and a direct
-      # link that works without opening the Actions run). Re-running the same
-      # version replaces the files.
-      - name: Publish pre-release
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Check the version and the notes
+        id: check
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $v = "${{ steps.pkg.outputs.version }}"
-          $tag = "v$v"
-          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag out/*.zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "FortyCollect $v" --notes "Windows installer and portable build of FortyCollect $v."
-          } else {
-            gh release upload $tag out/*.zip --repo $env:GITHUB_REPOSITORY --clobber
-          }
+          v=$(jq -r .version src-tauri/tauri.conf.json | tr -d '\r')
+          grep -qxF "version = \"$v\"" Cargo.toml
+          [ "$(jq -r .version package.json | tr -d '\r')" = "$v" ]
+          grep -qxF "## $v" CHANGELOG.md
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            if gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "::error::$v is already published"; exit 1; fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: npm ci
+      - run: npx tauri build -- --locked
+      # Everything is a .zip so it can be downloaded where .exe files are blocked.
+      - name: Package zips
+        shell: pwsh
+        run: ./tools/package-windows.ps1 -Version ${{ steps.check.outputs.version }} -Target target/release -Out out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: FortyCollect-${{ steps.check.outputs.version }}-Windows
+          path: out/*.zip
+          if-no-files-found: error
+
+  # The only job that may write to the repository. It builds nothing.
+  publish:
+    name: Publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 .
+          git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: FortyCollect-${{ env.VERSION }}-Windows
+          path: out
+      - run: tools/update-manifest.sh out "$VERSION"
+      # Uploads to a draft first, so nobody sees half a release. A published
+      # version is never replaced.
+      - name: Publish
+        run: |
+          awk -v v="$VERSION" '/^## /{on=($2==v);next} on' CHANGELOG.md > notes.md
+          gh release create "v$VERSION" out/*.zip out/update.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "FortyCollect $VERSION" --notes-file notes.md

@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use forty_core::guard::{api_is_read, HttpMethod};
+use forty_core::guard::{api_is_read, body_text, HttpMethod};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -249,12 +249,41 @@ impl RestClient {
         };
         // The rendered text shown to the user has the exact path, so the VDOM
         // must not be appended silently here.
-        let mut req = self.http.request(m, format!("{}{}", self.base, path)).bearer_auth(self.token.as_str());
+        let url = exact_url(&self.base, path)?;
+        let mut req = self.http.request(m, url).bearer_auth(self.token.as_str());
         if let Some(b) = body {
-            req = req.json(b);
+            req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body_text(b));
         }
         let resp = req.send().await.map_err(|e| self.map_send_err(e))?;
         let resp = Self::check(resp, path).await?;
         Ok(resp.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// Parse a write's URL and refuse it if the HTTP client would send another
+/// path or query than the one the user confirmed.
+fn exact_url(base: &str, path: &str) -> Result<reqwest::Url, NetError> {
+    let url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| NetError::Other(format!("bad URL: {e}")))?;
+    let sent = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    if sent != path || url.fragment().is_some() {
+        return Err(NetError::Other("not sent: the address would differ from the one shown".into()));
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_url;
+
+    #[test]
+    fn a_write_goes_to_the_shown_path_only() {
+        let b = "https://10.0.0.1:443";
+        assert!(exact_url(b, "/api/v2/cmdb/firewall/address/a%20b?vdom=root").is_ok());
+        for p in ["/api/v2/cmdb/../x", "/api/v2/cmdb/%2e%2e/x", "/api/v2/cmdb/x#y", "/api/v2/cmdb/a b", "/api/v2/cmdb/x?a='b'"] {
+            assert!(exact_url(b, p).is_err(), "{p}");
+        }
     }
 }

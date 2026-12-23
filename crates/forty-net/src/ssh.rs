@@ -253,6 +253,11 @@ impl SshSession {
         // Get past a post-login banner ("Press 'a' to accept") before typing,
         // otherwise the first character of the script answers the banner.
         let greeting = wait_ready(&mut ch).await?;
+        if prompt_host(&greeting).is_none() {
+            // Something else is waiting for input, so nothing may be typed.
+            let _ = ch.close().await;
+            return Err(NetError::Other(format!("nothing was sent: no FortiOS prompt after login: {}", greeting.trim())));
+        }
         let mut run = ScriptRun { output: strip_banner(&greeting), stopped: None };
         for (i, line) in lines.iter().enumerate() {
             let last = i + 1 == lines.len();

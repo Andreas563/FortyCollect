@@ -70,7 +70,7 @@ pub enum WriteAction {
 }
 
 /// Where a staged write is going. Filled in from the vault, never from the UI.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Target {
     pub device_id: Uuid,
     pub label: String,
@@ -259,12 +259,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn validate_action(a: &WriteAction) -> Result<()> {
     match a {
-        WriteAction::Api { method, path, .. } => {
+        WriteAction::Api { method, path, body } => {
             if *method == HttpMethod::Get {
                 return Err(Error::Invalid("GET is a read and does not need staging".into()));
             }
-            if !path.starts_with("/api/v2/") || path.contains("..") || path.chars().any(|c| c.is_control() || c == ' ') {
-                return Err(Error::Invalid("API path must start with /api/v2/".into()));
+            if !valid_api_path(path) {
+                return Err(Error::Invalid("the API path must start with /api/v2/ and hold only plain URL characters (write others as %XX), without `..` or `#`".into()));
+            }
+            if body.as_ref().is_some_and(|b| body_text(b).chars().any(|c| c != '\n' && is_hidden(c))) {
+                return Err(Error::Invalid(HIDDEN.into()));
             }
         }
         WriteAction::Cli { lines, hold_secs } => {
@@ -274,8 +277,8 @@ fn validate_action(a: &WriteAction) -> Result<()> {
             if lines.is_empty() || lines.iter().all(|l| l.trim().is_empty()) {
                 return Err(Error::Invalid("no CLI commands given".into()));
             }
-            if lines.iter().any(|l| l.chars().any(|c| c.is_control() && c != '\t')) {
-                return Err(Error::Invalid("CLI lines must not contain control characters".into()));
+            if let Some(l) = lines.iter().find(|l| l.chars().any(is_hidden)) {
+                return Err(Error::Invalid(format!("{HIDDEN}: {}", l.trim().escape_debug())));
             }
             if let Some(l) = lines.iter().find(|l| l.contains('?')) {
                 return Err(Error::Invalid(format!("{QUESTION_MARK}: {}", l.trim())));
@@ -283,6 +286,40 @@ fn validate_action(a: &WriteAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const HIDDEN: &str = "the text has a tab, a control character or an invisible character, so it would not be sent as it looks. Replace it with a normal space or remove it";
+
+/// Characters that do not show as what they are: control characters (a tab
+/// also completes words on the FortiOS console), invisible and
+/// direction-changing characters, and spaces that only look like a space.
+pub fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A path that an HTTP client sends exactly as written: no characters it
+/// would encode or cut off, and no segments it would resolve.
+pub fn valid_api_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+    path.starts_with("/api/v2/")
+        && b.iter().enumerate().all(|(i, c)| match c {
+            b'%' => hex(i + 1) && hex(i + 2),
+            c => c.is_ascii_alphanumeric() || b"/?&=._-~:@+,;()*!$".contains(c),
+        })
+        && !path.contains("..")
+        && !path.contains("/./")
+        && !path.to_ascii_lowercase().contains("%2e")
+}
+
+/// The JSON body as it is shown and as it is sent.
+pub fn body_text(body: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(body).unwrap_or_default()
 }
 
 /// FortiOS 7.4 and later ask for the administrator's password when an admin,
@@ -299,16 +336,17 @@ pub fn touches_admins(lines: &[String]) -> bool {
 pub fn render(t: &Target, a: &WriteAction) -> String {
     match a {
         WriteAction::Api { method, path, body } => {
+            let host = if t.host.contains(':') && !t.host.starts_with('[') { format!("[{}]", t.host) } else { t.host.clone() };
             let mut s = format!(
                 "{} https://{}:{}{}\nAuthorization: Bearer <API token from vault>\n",
                 method.as_str(),
-                t.host,
+                host,
                 t.api_port,
                 path
             );
             if let Some(b) = body {
                 s.push_str("Content-Type: application/json\n\n");
-                s.push_str(&serde_json::to_string_pretty(b).unwrap_or_default());
+                s.push_str(&body_text(b));
                 s.push('\n');
             }
             s
@@ -337,7 +375,7 @@ pub fn render(t: &Target, a: &WriteAction) -> String {
 
 // ----- Read classification --------------------------------------------------
 
-/// `diagnose` / `execute` commands that only read state.
+/// `diagnose` / `execute` commands that only read state. Matched on whole words.
 const SAFE_PREFIXES: &[&str] = &[
     "diagnose sys session list",
     "diagnose sys session stat",
@@ -346,7 +384,6 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose sys top-summary",
     "diagnose sys ha status",
     "diagnose firewall auth list",
-    "get wireless-controller wtp-status",
     "diagnose sys ha checksum show",
     "diagnose sys ha checksum cluster",
     "diagnose sys sdwan health-check",
@@ -370,27 +407,31 @@ const SAFE_PREFIXES: &[&str] = &[
     "diagnose vpn ike status",
     "diagnose switch-controller switch-info",
     "diagnose switch-controller mac-cache show",
-    "diagnose wireless-controller wlac -c",
-    "diagnose wireless-controller wlac -d",
+    // Other `wlac` commands act on the network, for example the VLAN probe
+    // (`-c vlan-probe-cmd`) and `wtpcmd`.
+    "diagnose wireless-controller wlac -c wtp",
+    "diagnose wireless-controller wlac -c sta",
+    "diagnose wireless-controller wlac -c vap",
+    "diagnose wireless-controller wlac -c ws",
+    "diagnose wireless-controller wlac -c darrp",
+    "diagnose wireless-controller wlac -c ap-status",
+    "diagnose wireless-controller wlac -c ap-rogue",
+    "diagnose wireless-controller wlac -c rf-analysis",
+    "diagnose wireless-controller wlac -c vlan-probe-rpt",
+    "diagnose wireless-controller wlac -d wtp",
+    "diagnose wireless-controller wlac -d sta",
     "diagnose user device list",
     "diagnose autoupdate versions",
     "diagnose debug crashlog read",
     "diagnose debug report",
-    "execute ping ",
-    "execute ping6 ",
-    "execute traceroute ",
-    "execute traceroute6 ",
+    "execute ping",
+    "execute ping6",
+    "execute traceroute",
+    "execute traceroute6",
     "execute switch-controller get-conn-status",
     "execute switch-controller get-physical-conn",
     "execute log display",
     "execute dhcp lease-list",
-    "diagnose switch-controller switch-info lldp",
-    "diagnose switch-controller switch-info mac-table",
-    "diagnose switch-controller switch-info port-stats",
-    "diagnose switch-controller switch-info poe",
-    "diagnose switch-controller switch-info 802.1x",
-    "diagnose wireless-controller wlac -d sta",
-    "diagnose hardware sysinfo memory",
     "diagnose ips anomaly list",
 ];
 
@@ -399,6 +440,27 @@ const DANGEROUS_WORDS: &[&str] = &[
     "clear", "kill", "delete", "del", "reset", "reboot", "shutdown", "restore", "factoryreset", "format", "recalculate", "set", "add", "enable", "disable", "flush",
     "start", "stop", "restart", "upgrade", "update", "erase", "purge", "generate-key",
 ];
+
+/// Verbs that FortiOS would also accept shortened, such as `wlac -d wtp <sn> res`.
+const SHORTENED: &[&str] = &["clear", "delete", "disable", "flush", "kill", "purge", "reboot", "recalculate", "reset", "restart", "restore", "shutdown"];
+
+fn is_dangerous_word(w: &str) -> bool {
+    DANGEROUS_WORDS.contains(&w) || (w.chars().all(|c| c.is_ascii_alphabetic()) && SHORTENED.iter().any(|v| v.starts_with(w)))
+}
+
+fn quotes_closed(line: &str) -> bool {
+    let (mut open, mut escaped) = (None, false);
+    for c in line.chars() {
+        match (c, open) {
+            _ if escaped => escaped = false,
+            ('\\', _) => escaped = true,
+            ('"' | '\'', None) => open = Some(c),
+            (c, Some(q)) if c == q => open = None,
+            _ => {}
+        }
+    }
+    open.is_none()
+}
 
 /// `?` opens the FortiOS help the moment it is typed, also in the middle of a
 /// line, so what FortiOS would run is not what the user saw.
@@ -414,8 +476,14 @@ pub enum CliClass {
 /// Decide whether one CLI line only reads state. Anything not positively
 /// known to be a read is a write.
 pub fn classify_cli(line: &str) -> CliClass {
-    if line.chars().any(|c| c.is_control() && c != '\t') {
-        return CliClass::Write("contains control characters".into());
+    if line.chars().any(is_hidden) {
+        return CliClass::Write("contains a tab, control or invisible character".into());
+    }
+    if line.contains(';') {
+        return CliClass::Write("contains ';'".into());
+    }
+    if line.trim_end().ends_with('\\') || !quotes_closed(line) {
+        return CliClass::Write("ends inside a quoted text, so FortiOS would wait for more".into());
     }
     if line.contains('?') {
         return CliClass::Write(QUESTION_MARK.into());
@@ -435,9 +503,6 @@ pub fn classify_cli(line: &str) -> CliClass {
         }
     }
     let lower = cmd.to_ascii_lowercase();
-    if lower.contains(';') {
-        return CliClass::Write("contains ';'".into());
-    }
     // `sudo <global|vdom> <command>` runs a command in another context; it is
     // a read exactly when the wrapped command is.
     if let Some(rest) = lower.strip_prefix("sudo ") {
@@ -455,15 +520,18 @@ pub fn classify_cli(line: &str) -> CliClass {
     }
     let first = lower.split(' ').next().unwrap_or("");
     match first {
+        // `get test <daemon> <level>` is a test command: some levels restart
+        // the daemon or clear its state. FortiOS also accepts it shortened.
+        "get" if lower.split(' ').nth(1).is_some_and(|w| "test".starts_with(w)) => CliClass::Write("`get test` can restart or change a FortiOS process".into()),
         "get" | "show" => CliClass::Read,
         "diagnose" | "diag" | "execute" | "exec" => {
             let expanded = lower
                 .replacen("diag ", "diagnose ", 1)
                 .replacen("exec ", "execute ", 1);
-            if SAFE_PREFIXES.iter().any(|p| expanded == p.trim_end() || expanded.starts_with(p)) {
+            if SAFE_PREFIXES.iter().any(|p| expanded.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))) {
                 // `session list` is a read, but `session clear` must never slip
                 // through on a prefix, so double-check dangerous verbs.
-                if expanded.split(' ').any(|w| DANGEROUS_WORDS.contains(&w)) {
+                if expanded.split(' ').any(is_dangerous_word) {
                     return CliClass::Write(format!("`{first}` command with a destructive verb"));
                 }
                 CliClass::Read
@@ -477,7 +545,7 @@ pub fn classify_cli(line: &str) -> CliClass {
 
 /// REST reads: only `GET` under `/api/v2/`.
 pub fn api_is_read(method: &HttpMethod, path: &str) -> bool {
-    *method == HttpMethod::Get && path.starts_with("/api/v2/") && !path.contains("..")
+    *method == HttpMethod::Get && valid_api_path(path)
 }
 
 #[cfg(test)]
@@ -511,6 +579,15 @@ mod tests {
             "diagnose wireless-controller wlac -c wtp",
             "diagnose sys ha checksum cluster",
             "diagnose netlink brctl name host root.b",
+            "diagnose sys top 2 20 1",
+            "diagnose sys top-summary",
+            "diagnose wireless-controller wlac -d sta",
+            "diagnose switch-controller switch-info 802.1X S1",
+            "execute switch-controller get-physical-conn standard fortilink",
+            "get system performance status",
+            "get wireless-controller wtp-status",
+            "show firewall address \"a b\"",
+            "show | grep 'set name'",
         ] {
             assert_eq!(classify_cli(r), CliClass::Read, "{r}");
         }
@@ -532,6 +609,23 @@ mod tests {
             "diagnose netlink brctl",
             "execute ping 8.8.8.8 ?",
             "get system ?",
+            // Whole words only, and nothing that is not a known read.
+            "diagnose sys topx",
+            "diagnose sys session listen",
+            "diagnose wireless-controller wlac -c vlan-probe-cmd FP1 0 0 1 10 3 5",
+            "diagnose wireless-controller wlac -d wtp FP1 reset",
+            "diagnose wireless-controller wlac -d wtp FP1 res",
+            "diagnose wireless-controller wlac -d wtp FP1 r",
+            // Test levels can restart a process.
+            "get test dnsproxy 99",
+            "get te dnsproxy 99",
+            "sudo global get test ipsmonitor 99",
+            // Typed differently from how it looks, or left waiting for more.
+            "get system\tstatus",
+            "get system status\u{200b}",
+            "show \"abc",
+            "show abc\\",
+            "show | grep a; execute reboot",
         ] {
             assert!(matches!(classify_cli(w), CliClass::Write(_)), "{w}");
         }
@@ -594,6 +688,15 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_are_refused() {
+        let mut g = Guard::new();
+        for l in ["set\tname x", "set name \"a\u{200b}b\"", "set name \"a\u{202e}b\"", "set name a\u{a0}b", "set name \u{7}"] {
+            assert!(g.stage(target(), WriteAction::Cli { lines: vec![l.into()], hold_secs: 0 }, "").is_err(), "{l:?}");
+        }
+        assert!(g.stage(target(), WriteAction::Cli { lines: vec!["set comments \"Kælder på 1. sal\"".into()], hold_secs: 0 }, "").is_ok());
+    }
+
+    #[test]
     fn expiry() {
         let mut g = Guard::new();
         let t0 = OffsetDateTime::now_utc();
@@ -631,6 +734,19 @@ mod tests {
         assert!(g.stage(target(), get, "").is_err());
         let bad = WriteAction::Api { method: HttpMethod::Post, path: "/etc/passwd".into(), body: None };
         assert!(g.stage(target(), bad, "").is_err());
+        // Anything an HTTP client would rewrite, so the pop-up would be wrong.
+        for p in ["#x", "/%2e%2e/monitor/x", "/../x", "/a/./b", " x", "'x'", "\\x", "æ", "%zz", "%2", "\u{202e}x"] {
+            let path = format!("/api/v2/cmdb/firewall{p}");
+            assert!(g.stage(target(), WriteAction::Api { method: HttpMethod::Post, path: path.clone(), body: None }, "").is_err(), "{path}");
+            assert!(!api_is_read(&HttpMethod::Get, &path), "{path}");
+        }
+        assert!(valid_api_path("/api/v2/cmdb/firewall/address/a%20b%2Fc?vdom=root&with_meta=1"));
+        let hidden = WriteAction::Api { method: HttpMethod::Put, path: "/api/v2/cmdb/x".into(), body: Some(serde_json::json!({"a": "b\u{202e}c"})) };
+        assert!(g.stage(target(), hidden, "").is_err());
+        // An IPv6 address is shown with the brackets it is sent with.
+        let t6 = Target { host: "fd00::1".into(), ..target() };
+        let del = WriteAction::Api { method: HttpMethod::Delete, path: "/api/v2/cmdb/x/1".into(), body: None };
+        assert!(g.stage(t6, del, "").unwrap().rendered.starts_with("DELETE https://[fd00::1]:443/api/v2/cmdb/x/1\n"));
         assert!(api_is_read(&HttpMethod::Get, "/api/v2/monitor/system/status"));
         assert!(!api_is_read(&HttpMethod::Post, "/api/v2/monitor/system/reboot"));
     }

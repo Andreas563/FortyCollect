@@ -90,6 +90,13 @@ pub fn run() {
             app.manage(Arc::new(App::new(open_core(&dir), &version, "desktop", emit)));
             app.manage(updater::Updater::new(app.path().app_local_data_dir()?));
             #[cfg(feature = "update-test")]
+            if std::env::var_os("FORTY_UPDATE_SEED").is_some() {
+                // Something in the vault that the update must leave alone.
+                let app = app.state::<Arc<App>>();
+                let args = serde_json::json!({ "name": "Update test", "notes": "" });
+                tauri::async_runtime::block_on(forty_app::rpc(&app, "customer_add", args))?;
+            }
+            #[cfg(feature = "update-test")]
             if std::env::var_os("FORTY_UPDATE_PORT").is_some() {
                 let h = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

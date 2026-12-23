@@ -37,10 +37,22 @@ function Start-App($exe, [switch]$Update) {
   if ($Update) { $env:FORTY_UPDATE_PORT = $port; $env:FORTY_UPDATE_KEY = $goodPub } else { Remove-Item Env:FORTY_UPDATE_PORT, Env:FORTY_UPDATE_KEY -ErrorAction SilentlyContinue }
   Start-Process $exe
 }
+# Runs one case; a failure is reported and the other cases still run.
+$failed = @()
 function Test-Update($what, $exe, $after) {
+  try { Invoke-Case $what $exe $after } catch {
+    $script:failed += $what
+    Write-Host "FAILED  $_"
+    Get-ChildItem (Split-Path $exe), (Split-Path $after), "$env:LOCALAPPDATA/dk.fortycollect.app" -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object FullName, Length | Out-String -Width 200 | Write-Host
+    Stop-App
+  }
+}
+function Invoke-Case($what, $exe, $after) {
   if ((Version $exe) -ne $OldVersion) { throw "$what : the old version is not installed at $exe" }
+  $env:FORTY_UPDATE_SEED = "1"
   Start-App $exe
   Start-Sleep 8
+  Remove-Item Env:FORTY_UPDATE_SEED
   Stop-App
   $before = (Get-FileHash $vault).Hash
   Start-App $exe -Update
@@ -90,3 +102,4 @@ try {
   Stop-App
   Stop-Process $server -ErrorAction SilentlyContinue
 }
+if ($failed) { throw "failed: $($failed -join ', ')" }
